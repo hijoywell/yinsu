@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Yinsu</string>
+
+    <!-- 图库 -->
+    <string name="tab_gallery">图库</string>
+    <string name="tab_files">文件</string>
+    <string name="tab_recordings">录音</string>
+    <string name="tab_settings">设置</string>
+
+    <!-- 连接 -->
+    <string name="conn_connected">已连接</string>
+    <string name="conn_disconnected">未连接到设备</string>
+    <string name="conn_connecting">正在连接…</string>
+    <string name="conn_retry">重新连接</string>
+    <string name="conn_manual_ip">手动输入 IP</string>
+
+    <!-- 通用 -->
+    <string name="action_retry">重试</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_confirm">确定</string>
+    <string name="action_download">保存</string>
+    <string name="action_delete">删除</string>
+    <string name="action_share">分享</string>
+    <string name="action_upload">上传</string>
+    <string name="action_refresh">刷新</string>
+    <string name="action_more">更多</string>
+
+    <!-- 空状态 -->
+    <string name="empty_media">暂无媒体</string>
+    <string name="empty_media_hint">点击右上角上传，把手机照片传到设备</string>
+    <string name="empty_conn_title">还没有连接到设备</string>
+    <string name="empty_conn_hint">请确认手机已连接 WiFi「GreatProduct」</string>
+</resources>

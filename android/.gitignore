@@ -1,0 +1,21 @@
+# Android 构建产物
+android/app/build/
+android/build/
+
+# Gradle
+android/.gradle/
+
+# 本地 SDK 路径
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# iOS
+ios/build/
+DerivedData/
+
+# 系统
+.DS_Store
+Thumbs.db

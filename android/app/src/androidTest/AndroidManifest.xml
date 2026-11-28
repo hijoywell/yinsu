@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Give the test-only APK a transparent, visible entry on handsets that reject headless APKs. -->
+    <application android:label="Yinsu Android Tests" android:icon="@android:drawable/ic_menu_info_details">
+        <activity android:name="com.yinsu.app.testing.TestPackageActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

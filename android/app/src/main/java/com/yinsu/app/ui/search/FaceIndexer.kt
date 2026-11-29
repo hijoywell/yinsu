@@ -57,6 +57,9 @@ internal class FaceIndexer @Inject constructor(
         val cropDir = File(context.filesDir, "face_crops")
         check(cropDir.isDirectory || cropDir.mkdirs()) { "Cannot create face crop directory" }
         val uriKey = sha256Prefix(uri.toString())
+        val allFaceRects = faces.map { (face) ->
+            IntRect(face.box.left, face.box.top, face.box.right, face.box.bottom)
+        }
         val indexed = mutableListOf<IndexedFace>()
         for ((face, encoding) in faces) {
             ensureActive()
@@ -74,11 +77,22 @@ internal class FaceIndexer @Inject constructor(
             val isCore = minSide >= CORE_MIN_FACE_PX && face.confidence >= CORE_MIN_CONFIDENCE &&
                 abs(face.yawDeg) <= CORE_MAX_YAW_DEG && abs(face.pitchDeg) <= CORE_MAX_PITCH_DEG &&
                 encoding.sharpness >= CORE_MIN_SHARPNESS
+            val clothing = extractClothing(uprightBitmap, box, allFaceRects)
             val cropFile = File(cropDir, "${uriKey}_${indexed.size}.jpg")
-            saveSquareAvatar(uprightBitmap, box, cropFile)
-            indexed += IndexedFace(encoding.embedding, cropFile.absolutePath, box.width() * box.height(), quality, isCore)
+            ScanTiming.measured(ScanTiming.CROP_IO) { saveSquareAvatar(uprightBitmap, box, cropFile) }
+            indexed += IndexedFace(encoding.embedding, cropFile.absolutePath, box.width() * box.height(), quality, isCore, clothing)
         }
         FaceDetectionOutput(summaries, indexed)
+    }
+
+    private fun extractClothing(bitmap: Bitmap, box: Rect, allFaces: List<IntRect>): FloatArray? {
+        val faceRect = IntRect(box.left, box.top, box.right, box.bottom)
+        val torso = ClothingDescriptor.torsoBounds(faceRect, allFaces, bitmap.width, bitmap.height) ?: return null
+        val w = torso.width
+        val h = torso.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, torso.left, torso.top, w, h)
+        return ClothingDescriptor.extract(pixels, w, h)
     }
 
     private fun saveSquareAvatar(bitmap: Bitmap, box: Rect, file: File) {

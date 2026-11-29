@@ -283,3 +283,92 @@ private fun matchKeyword(text: String, keyword: String): Boolean {
 }
 
 internal fun classifyPhoto(name: String, folder: String?): PhotoTag? = PhotoTag.match(name, folder)
+
+private val nonHumanSubjectKeywords = listOf(
+    "sculpture", "statue", "figurine", "doll", "toy", "plush", "stuffed toy", "teddy",
+    "cartoon", "anime", "comics", "clock", "watch", "poster", "painting", "drawing",
+    "illustration", "mannequin", "action figure", "artifact", "museum", "pottery",
+    "ceramic", "mask", "puppet", "monument", "carving", "bust", "art", "artwork",
+    "sketch", "fresco", "mural", "relief", "bronze", "marble", "antique", "terracotta",
+    "porcelain", "vase", "jug", "pitcher", "tableware", "earthenware", "archaeology",
+)
+
+private val humanSubjectKeywords = listOf(
+    "person", "people", "selfie", "smile", "smiling", "child", "baby", "toddler",
+    "crowd", "portrait", "family", "team", "wedding", "bride", "groom", "boy",
+    "girl", "man", "woman", "human", "hair", "eyelash", "flesh",
+)
+
+/**
+ * True when any label strongly points at an inanimate face-like subject (statue, doll, cartoon,
+ * poster...). Independent of whether people are also present, so callers can decide to inspect
+ * individual face crops in mixed photos (people + statue) instead of dropping the whole photo.
+ */
+internal fun hasNonHumanHint(labels: List<ScoredLabel>): Boolean =
+    labels.any { scored ->
+        scored.confidence >= 0.65f && nonHumanSubjectKeywords.any { matchKeyword(scored.text, it) }
+    }
+
+private val humanIdentityKeywords = listOf(
+    "person", "people", "selfie", "child", "baby", "toddler", "crowd",
+    "family", "team", "wedding", "bride", "groom", "boy", "girl", "man", "woman", "human",
+)
+
+/**
+ * Face-crop variant of [isNonHumanSubject]. Tight face crops of dolls, statues, paintings, and
+ * museum figurines often carry painted hair, eyelashes, smiles, or "Portrait", so only direct
+ * live-human identity labels veto a strong inanimate/artwork subject label (>= 0.68).
+ */
+internal fun isNonHumanFaceCrop(labels: List<ScoredLabel>): Boolean {
+    if (labels.isEmpty()) return false
+    val strongNonHuman = labels.any { scored ->
+        scored.confidence >= 0.68f && nonHumanSubjectKeywords.any { matchKeyword(scored.text, it) }
+    }
+    if (!strongNonHuman) return false
+    val strongHuman = labels.any { scored ->
+        scored.confidence >= 0.70f && humanIdentityKeywords.any { matchKeyword(scored.text, it) }
+    }
+    return !strongHuman
+}
+
+private val nonCameraArtworkStems = Regex(
+    """^(?:poster|fanart|landscape|backdrop|banner|clearart|disc|wallpaper|sticker|emoji|meme|cover)(?:[-_]\d+)?$""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val nonCameraArtworkLabels = listOf(
+    "poster", "comics", "cartoon", "anime", "illustration", "drawing", "painting", "graphic design", "animation",
+)
+
+/**
+ * Returns true for non-camera artwork/posters/media-scraper files (e.g. movie `poster.jpg`,
+ * `fanart.jpg`, `landscape.jpg`, wallpapers, comics) so they are excluded from person indexing.
+ * Real camera photos (carrying camera EXIF) and normal edited/WeChat family photos (`MEITU_`,
+ * `mmexport`, `wx_camera`) are never rejected by this rule.
+ */
+internal fun isNonCameraArtwork(
+    name: String,
+    hasCameraExif: Boolean,
+    labels: List<ScoredLabel> = emptyList(),
+): Boolean {
+    if (hasCameraExif) return false
+    val stem = name.trim().substringBeforeLast('.')
+    if (stem.isNotEmpty() && nonCameraArtworkStems.matches(stem)) return true
+    return labels.any { scored ->
+        scored.confidence >= 0.72f && nonCameraArtworkLabels.any { matchKeyword(scored.text, it) }
+    }
+}
+
+/**
+ * Returns true when on-device content labels strongly point to an inanimate face-like subject
+ * (statue, pottery figurine, doll, plush toy, clock, poster, etc.) with no competing human signal.
+ * Photos of a person holding a toy carry human labels too and are NOT rejected.
+ */
+internal fun isNonHumanSubject(labels: List<ScoredLabel>): Boolean {
+    if (labels.isEmpty()) return false
+    if (!hasNonHumanHint(labels)) return false
+    val hasHuman = labels.any { scored ->
+        scored.confidence >= 0.55f && humanSubjectKeywords.any { matchKeyword(scored.text, it) }
+    }
+    return !hasHuman
+}

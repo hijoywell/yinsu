@@ -59,6 +59,57 @@ class PhotoTaggingSubjectTest {
         assertEquals(PhotoTag.Screenshot, classifyPhoto("Screenshot_001.jpg", "植物"))
     }
 
+    @Test fun mixedPeopleAndStatuePhotoKeepsPeopleButFlagsNonHumanHint() {
+        val mixed = listOf(ScoredLabel("Girl", 0.95f), ScoredLabel("Toy", 0.88f), ScoredLabel("Figurine", 0.80f))
+        // People present: the whole photo must NOT be suppressed...
+        assertFalse(isNonHumanSubject(mixed))
+        // ...but the non-human hint lets the tagger inspect individual face crops instead.
+        assertTrue(hasNonHumanHint(mixed))
+
+        val pureStatue = listOf(ScoredLabel("Statue", 0.90f), ScoredLabel("Sculpture", 0.85f))
+        assertTrue(isNonHumanSubject(pureStatue))
+        assertTrue(hasNonHumanHint(pureStatue))
+
+        // A tight crop of the inanimate face carries no human signal -> per-face filter drops it.
+        val statueCrop = listOf(ScoredLabel("Toy", 0.90f), ScoredLabel("Cartoon", 0.82f))
+        assertTrue(isNonHumanSubject(statueCrop))
+        // A tight crop of a real face carries human signal -> kept even if a stray object label fires.
+        val realCrop = listOf(ScoredLabel("Smile", 0.90f), ScoredLabel("Hair", 0.85f), ScoredLabel("Toy", 0.70f))
+        assertFalse(isNonHumanSubject(realCrop))
+        // Tight face-crop detector: cartoon doll with painted hair/eyelash + strong Toy/Doll is rejected,
+        // while a real child crop with strong Person/Girl identity is kept.
+        val dollCropWithPaintedFeatures = listOf(
+            ScoredLabel("Toy", 0.85f),
+            ScoredLabel("Hair", 0.78f),
+            ScoredLabel("Eyelash", 0.72f),
+        )
+        assertTrue(isNonHumanFaceCrop(dollCropWithPaintedFeatures))
+        val realChildCrop = listOf(
+            ScoredLabel("Girl", 0.86f),
+            ScoredLabel("Smile", 0.88f),
+            ScoredLabel("Toy", 0.74f),
+        )
+        assertFalse(isNonHumanFaceCrop(realChildCrop))
+        // Museum exhibits (statue/bust/painting/pottery) are rejected even when "Portrait" fires.
+        assertTrue(isNonHumanFaceCrop(listOf(ScoredLabel("Sculpture", 0.82f), ScoredLabel("Portrait", 0.78f))))
+        assertTrue(isNonHumanFaceCrop(listOf(ScoredLabel("Painting", 0.79f), ScoredLabel("Art", 0.84f), ScoredLabel("Portrait", 0.75f))))
+        assertTrue(isNonHumanFaceCrop(listOf(ScoredLabel("Pottery", 0.88f), ScoredLabel("Ceramic", 0.80f))))
+        // No non-human hint at all -> pure portraits skip per-crop labeling entirely.
+        assertFalse(hasNonHumanHint(listOf(ScoredLabel("Girl", 0.95f), ScoredLabel("Smile", 0.9f))))
+    }
+
+    @Test fun nonCameraArtworkRejectsMoviePostersWithoutDroppingMeituOrWeChatPhotos() {
+        assertTrue(isNonCameraArtwork("poster.jpg", hasCameraExif = false))
+        assertTrue(isNonCameraArtwork("fanart.jpg", hasCameraExif = false))
+        assertTrue(isNonCameraArtwork("landscape.jpg", hasCameraExif = false))
+        assertTrue(isNonCameraArtwork("random.png", hasCameraExif = false, labels = listOf(ScoredLabel("Poster", 0.80f))))
+        // Real camera photos (with EXIF) and edited/WeChat family photos are kept.
+        assertFalse(isNonCameraArtwork("poster.jpg", hasCameraExif = true))
+        assertFalse(isNonCameraArtwork("MEITU_20250717_203022086.jpg", hasCameraExif = false))
+        assertFalse(isNonCameraArtwork("mmexport1756478322868.jpg", hasCameraExif = false))
+        assertFalse(isNonCameraArtwork("wx_camera_1795872595234.jpg", hasCameraExif = false))
+    }
+
     private val distantFace = DetectedFaceSummary(width = 100, height = 100, yawDeg = 32f, pitchDeg = 0f)
 
     private fun tags(

@@ -1,11 +1,15 @@
 package com.yinsu.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import com.yinsu.app.ui.detail.DetailViewModel
 import com.yinsu.app.ui.detail.MediaDetailScreen
 import com.yinsu.app.ui.gallery.GalleryViewModel
 import com.yinsu.app.ui.gallery.GalleryViewerTransition
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
@@ -29,6 +33,8 @@ import com.yinsu.app.ui.onboarding.OnboardingScreen
 import com.yinsu.app.ui.recordings.RecordingsScreen
 import com.yinsu.app.ui.settings.SettingsScreen
 import com.yinsu.app.ui.search.PhotoSearchScreen
+import com.yinsu.app.ui.search.PhotoSearchViewModel
+import kotlinx.coroutines.delay
 
 private const val ROUTE_ONBOARDING = "onboarding"
 private const val ROUTE_GALLERY = "gallery"
@@ -124,6 +130,18 @@ fun YinsuRoot() {
                     }
                     composable(ROUTE_GALLERY) { entry ->
                         val detail: DetailViewModel = hiltViewModel(entry)
+                        val warmSearchVm: PhotoSearchViewModel = hiltViewModel(entry)
+                        val context = LocalContext.current
+                        LaunchedEffect(Unit) {
+                            // Warm the face/content search index quietly after gallery first frame
+                            // so opening Search feels instant instead of starting from scratch.
+                            delay(1_500)
+                            val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+                                else Manifest.permission.READ_EXTERNAL_STORAGE
+                            if (context.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) {
+                                warmSearchVm.refresh(granted = true, fullAccess = true)
+                            }
+                        }
                         GalleryScreen(
                             onOpenMedia = { items, index ->
                                 items.getOrNull(index)?.let { item ->

@@ -29,6 +29,7 @@ internal data class FaceRow(
     val timeSec: Long? = null,
     val lat: Double? = null,
     val lon: Double? = null,
+    val city: String? = null,
 )
 
 internal data class ScanRow(
@@ -41,10 +42,20 @@ internal data class ScanRow(
     val needsTagReview: Boolean = false,
 )
 
+/** One photo's completed scan output, ready for [LocalPhotoSearchIndex.saveScans]. */
+internal data class ScanWrite(
+    val uri: String,
+    val city: String?,
+    val tag: String,
+    val lat: Double?,
+    val lon: Double?,
+    val faces: List<IndexedFace>,
+)
+
 /** A rebuildable index, not a photo store. Reconcile against the currently authorized MediaStore rows. */
 @Singleton
 internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext context: Context) :
-    SQLiteOpenHelper(context, "local_photo_search.db", null, 16) {
+    SQLiteOpenHelper(context, "local_photo_search.db", null, 29) {
     private val appContext = context.applicationContext
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -57,6 +68,32 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
         )
         createFaceTable(db)
         createPersonCoverTable(db)
+        createPersonOverrideTables(db)
+    }
+
+    /** User-curated person overrides: ignored non-faces, must-link merges, and custom names. */
+    private fun createPersonOverrideTables(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS ignored_face (" +
+                "uri TEXT NOT NULL, idx INTEGER NOT NULL, PRIMARY KEY(uri, idx))",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS person_must_link (" +
+                "uri_a TEXT NOT NULL, idx_a INTEGER NOT NULL, " +
+                "uri_b TEXT NOT NULL, idx_b INTEGER NOT NULL, " +
+                "PRIMARY KEY(uri_a, idx_a, uri_b, idx_b))",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS person_cannot_link (" +
+                "uri_a TEXT NOT NULL, idx_a INTEGER NOT NULL, " +
+                "uri_b TEXT NOT NULL, idx_b INTEGER NOT NULL, " +
+                "PRIMARY KEY(uri_a, idx_a, uri_b, idx_b))",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS person_name (" +
+                "uri TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT NOT NULL, " +
+                "PRIMARY KEY(uri, idx))",
+        )
     }
 
     /** The face chosen as a person's cover. It is pinned there until that photo is deleted. */
@@ -149,6 +186,38 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
                 File(appContext.filesDir, "face_crops").listFiles()?.forEach { it.delete() }
                 File(appContext.noBackupFilesDir, "w600k_mbf.onnx").delete()
             }
+        }
+        if (oldVersion < 17) {
+            // Version 17 briefly shipped an extra centroid-collapse step in the person pass. It
+            // measured as a no-op on real libraries (613 -> 610 clusters) while weakening the
+            // mutual-preference and margin guards, so it was removed; nothing here needs changing.
+        }
+        if (oldVersion < 18) {
+            createPersonOverrideTables(db)
+        }
+        if (oldVersion < 29) {
+            createPersonOverrideTables(db)
+            if (oldVersion == 22) {
+                db.execSQL("DELETE FROM ignored_face")
+            }
+            // Purge face rows previously indexed from screenshots and movie-poster/artwork files
+            // (original photos in MediaStore are untouched).
+            val nonPhotoUris = db.rawQuery(
+                "SELECT uri FROM photo WHERE tag LIKE '%Screenshot%' OR lower(name) IN (" +
+                    "'poster.jpg','poster.png','poster.webp'," +
+                    "'fanart.jpg','fanart.png','fanart.webp'," +
+                    "'landscape.jpg','landscape.png','landscape.webp'," +
+                    "'backdrop.jpg','backdrop.png','backdrop.webp'," +
+                    "'banner.jpg','banner.png','clearart.png')",
+                null,
+            ).use { c ->
+                buildList { while (c.moveToNext()) add(c.getString(0)) }
+            }
+            for (uri in nonPhotoUris) {
+                deleteFacesInternal(db, uri, keepCrops = emptySet())
+                db.delete("person_cover", "uri = ?", arrayOf(uri))
+            }
+            db.execSQL("UPDATE face SET person = -1")
         }
     }
 
@@ -264,7 +333,7 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
     suspend fun allFaces(): List<FaceRow> = withContext(Dispatchers.IO) {
         readableDatabase.rawQuery(
             "SELECT f.uri, f.idx, f.person, f.embedding, f.crop, f.area, f.quality, f.is_core, " +
-                "f.clothing, p.date_seconds, p.lat, p.lon " +
+                "f.clothing, p.date_seconds, p.lat, p.lon, p.city " +
                 "FROM face f LEFT JOIN photo p ON f.uri = p.uri ORDER BY f.rowid",
             null,
         ).use { c ->
@@ -285,6 +354,7 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
                             timeSec = if (c.isNull(9)) null else c.getLong(9),
                             lat = if (c.isNull(10)) null else c.getDouble(10),
                             lon = if (c.isNull(11)) null else c.getDouble(11),
+                            city = if (c.isNull(12)) null else c.getString(12),
                         ),
                     )
                 }
@@ -300,43 +370,55 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
         lat: Double?,
         lon: Double?,
         faces: List<IndexedFace>,
-    ) = withContext(Dispatchers.IO) {
+    ) = saveScans(listOf(ScanWrite(uri, city, tag, lat, lon, faces)))
+
+    /**
+     * Publish several scans together. The gallery loop batches these so each photo no longer pays
+     * for its own transaction commit; one invalid face still rolls the whole batch back.
+     */
+    suspend fun saveScans(writes: List<ScanWrite>) = withContext(Dispatchers.IO) {
+        if (writes.isEmpty()) return@withContext
         val db = writableDatabase
-        val keep = faces.mapTo(HashSet()) { it.crop }
         db.beginTransaction()
         try {
-            deleteFacesInternal(db, uri, keepCrops = keep)
-            db.delete("person_cover", "uri = ?", arrayOf(uri))
-            faces.forEachIndexed { idx, face ->
-                require(face.embedding.size == 128 && face.embedding.all { it.isFinite() })
-                val values = ContentValues().apply {
-                    put("uri", uri)
-                    put("idx", idx)
-                    put("person", -1)
-                    put("embedding", floatsToBlob(face.embedding))
-                    put("crop", face.crop)
-                    put("area", face.area)
-                    put("quality", face.quality)
-                    put("is_core", if (face.isCore) 1 else 0)
-                    if (face.clothing != null) put("clothing", floatsToBlob(face.clothing))
-                    else putNull("clothing")
-                }
-                db.insertWithOnConflict("face", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-                    .also { check(it != -1L) { "Could not save face" } }
-            }
-            val state = ContentValues().apply {
-                put("city", city)
-                put("tag", tag)
-                put("lat", lat)
-                put("lon", lon)
-                put("needs_tag_review", 0)
-                put("scanned", 1)
-            }
-            check(db.update("photo", state, "uri = ?", arrayOf(uri)) == 1) { "Missing photo index row" }
+            for (write in writes) saveScanInternal(db, write)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    private fun saveScanInternal(db: SQLiteDatabase, write: ScanWrite) {
+        val (uri, city, tag, lat, lon, faces) = write
+        val keep = faces.mapTo(HashSet()) { it.crop }
+        deleteFacesInternal(db, uri, keepCrops = keep)
+        db.delete("person_cover", "uri = ?", arrayOf(uri))
+        faces.forEachIndexed { idx, face ->
+            require(face.embedding.size == 128 && face.embedding.all { it.isFinite() })
+            val values = ContentValues().apply {
+                put("uri", uri)
+                put("idx", idx)
+                put("person", -1)
+                put("embedding", floatsToBlob(face.embedding))
+                put("crop", face.crop)
+                put("area", face.area)
+                put("quality", face.quality)
+                put("is_core", if (face.isCore) 1 else 0)
+                if (face.clothing != null) put("clothing", floatsToBlob(face.clothing))
+                else putNull("clothing")
+            }
+            db.insertWithOnConflict("face", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                .also { check(it != -1L) { "Could not save face" } }
+        }
+        val state = ContentValues().apply {
+            put("city", city)
+            put("tag", tag)
+            put("lat", lat)
+            put("lon", lon)
+            put("needs_tag_review", 0)
+            put("scanned", 1)
+        }
+        check(db.update("photo", state, "uri = ?", arrayOf(uri)) == 1) { "Missing photo index row" }
     }
 
     /** Pinned cover faces whose photo still exists. */
@@ -393,6 +475,204 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
         }
     }
 
+    /** Faces explicitly hidden / marked as non-human by the user. */
+    suspend fun ignoredFaces(): Set<Pair<String, Int>> = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.delete("ignored_face", "uri NOT IN (SELECT uri FROM photo)", null)
+        db.rawQuery("SELECT uri, idx FROM ignored_face", null).use { c ->
+            buildSet {
+                while (c.moveToNext()) {
+                    ensureActive()
+                    add(c.getString(0) to c.getInt(1))
+                }
+            }
+        }
+    }
+
+    suspend fun ignoreFaces(faces: Collection<Pair<String, Int>>) = withContext(Dispatchers.IO) {
+        if (faces.isEmpty()) return@withContext
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for ((uri, idx) in faces) {
+                val values = ContentValues().apply { put("uri", uri); put("idx", idx) }
+                db.insertWithOnConflict("ignored_face", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                db.delete("person_cover", "uri = ? AND idx = ?", arrayOf(uri, idx.toString()))
+                db.delete("person_name", "uri = ? AND idx = ?", arrayOf(uri, idx.toString()))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun clearIgnoredFaces() = withContext(Dispatchers.IO) {
+        writableDatabase.delete("ignored_face", null, null)
+    }
+
+    /**
+     * Permanently removes specific false-positive face index rows (and their local crop files)
+     * detected by automatic non-human filtering without touching the original photo or `photo` row.
+     */
+    suspend fun deleteFaceEntries(faces: Collection<Pair<String, Int>>) = withContext(Dispatchers.IO) {
+        if (faces.isEmpty()) return@withContext
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for ((uri, idx) in faces) {
+                val args = arrayOf(uri, idx.toString())
+                db.rawQuery("SELECT crop FROM face WHERE uri = ? AND idx = ? AND crop IS NOT NULL", args).use { c ->
+                    while (c.moveToNext()) runCatching { File(c.getString(0)).delete() }
+                }
+                db.delete("face", "uri = ? AND idx = ?", args)
+                db.delete("ignored_face", "uri = ? AND idx = ?", args)
+                db.delete("person_cover", "uri = ? AND idx = ?", args)
+                db.delete("person_name", "uri = ? AND idx = ?", args)
+                db.delete(
+                    "person_must_link",
+                    "(uri_a = ? AND idx_a = ?) OR (uri_b = ? AND idx_b = ?)",
+                    arrayOf(uri, idx.toString(), uri, idx.toString()),
+                )
+                db.delete(
+                    "person_cannot_link",
+                    "(uri_a = ? AND idx_a = ?) OR (uri_b = ? AND idx_b = ?)",
+                    arrayOf(uri, idx.toString(), uri, idx.toString()),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** User-confirmed must-link face pairs that must cluster into the same person. */
+    suspend fun mustLinks(): List<Pair<Pair<String, Int>, Pair<String, Int>>> = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.delete(
+            "person_must_link",
+            "uri_a NOT IN (SELECT uri FROM photo) OR uri_b NOT IN (SELECT uri FROM photo)",
+            null,
+        )
+        db.rawQuery("SELECT uri_a, idx_a, uri_b, idx_b FROM person_must_link", null).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    ensureActive()
+                    add((c.getString(0) to c.getInt(1)) to (c.getString(2) to c.getInt(3)))
+                }
+            }
+        }
+    }
+
+    suspend fun addMustLink(a: Pair<String, Int>, b: Pair<String, Int>) = withContext(Dispatchers.IO) {
+        if (a == b) return@withContext
+        val (first, second) = canonicalPair(a, b)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(
+                "person_cannot_link",
+                "uri_a = ? AND idx_a = ? AND uri_b = ? AND idx_b = ?",
+                arrayOf(first.first, first.second.toString(), second.first, second.second.toString()),
+            )
+            val values = ContentValues().apply {
+                put("uri_a", first.first)
+                put("idx_a", first.second)
+                put("uri_b", second.first)
+                put("idx_b", second.second)
+            }
+            db.insertWithOnConflict("person_must_link", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** User-confirmed cannot-link face pairs that must stay in separate person clusters. */
+    suspend fun cannotLinks(): List<Pair<Pair<String, Int>, Pair<String, Int>>> = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.delete(
+            "person_cannot_link",
+            "uri_a NOT IN (SELECT uri FROM photo) OR uri_b NOT IN (SELECT uri FROM photo)",
+            null,
+        )
+        db.rawQuery("SELECT uri_a, idx_a, uri_b, idx_b FROM person_cannot_link", null).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    ensureActive()
+                    add((c.getString(0) to c.getInt(1)) to (c.getString(2) to c.getInt(3)))
+                }
+            }
+        }
+    }
+
+    suspend fun addCannotLink(a: Pair<String, Int>, b: Pair<String, Int>) = withContext(Dispatchers.IO) {
+        if (a == b) return@withContext
+        val (first, second) = canonicalPair(a, b)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(
+                "person_must_link",
+                "uri_a = ? AND idx_a = ? AND uri_b = ? AND idx_b = ?",
+                arrayOf(first.first, first.second.toString(), second.first, second.second.toString()),
+            )
+            val values = ContentValues().apply {
+                put("uri_a", first.first)
+                put("idx_a", first.second)
+                put("uri_b", second.first)
+                put("idx_b", second.second)
+            }
+            db.insertWithOnConflict("person_cannot_link", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun canonicalPair(
+        a: Pair<String, Int>,
+        b: Pair<String, Int>,
+    ): Pair<Pair<String, Int>, Pair<String, Int>> =
+        if (a.first < b.first || (a.first == b.first && a.second <= b.second)) a to b else b to a
+
+    /** Custom display names anchored to representative faces. */
+    suspend fun personNames(): Map<Pair<String, Int>, String> = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.delete("person_name", "uri NOT IN (SELECT uri FROM photo)", null)
+        db.rawQuery("SELECT uri, idx, name FROM person_name", null).use { c ->
+            buildMap {
+                while (c.moveToNext()) {
+                    ensureActive()
+                    val name = c.getString(2).trim()
+                    if (name.isNotEmpty()) put(c.getString(0) to c.getInt(1), name)
+                }
+            }
+        }
+    }
+
+    suspend fun setPersonName(faces: Collection<Pair<String, Int>>, anchor: Pair<String, Int>, name: String) =
+        withContext(Dispatchers.IO) {
+            val trimmed = name.trim()
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                for ((uri, idx) in faces) {
+                    db.delete("person_name", "uri = ? AND idx = ?", arrayOf(uri, idx.toString()))
+                }
+                if (trimmed.isNotEmpty()) {
+                    val values = ContentValues().apply {
+                        put("uri", anchor.first)
+                        put("idx", anchor.second)
+                        put("name", trimmed)
+                    }
+                    db.insertWithOnConflict("person_name", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+
     private fun deleteFacesInternal(db: SQLiteDatabase, uri: String, keepCrops: Set<String>) {
         db.rawQuery("SELECT crop FROM face WHERE uri = ? AND crop IS NOT NULL", arrayOf(uri)).use { c ->
             while (c.moveToNext()) {
@@ -401,6 +681,10 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
             }
         }
         db.delete("face", "uri = ?", arrayOf(uri))
+        db.delete("ignored_face", "uri = ?", arrayOf(uri))
+        db.delete("person_name", "uri = ?", arrayOf(uri))
+        db.delete("person_must_link", "uri_a = ? OR uri_b = ?", arrayOf(uri, uri))
+        db.delete("person_cannot_link", "uri_a = ? OR uri_b = ?", arrayOf(uri, uri))
     }
 
     private fun floatsToBlob(arr: FloatArray): ByteArray {

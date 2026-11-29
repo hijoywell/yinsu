@@ -7,11 +7,22 @@ import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 
 /**
- * Offline tuning harness for [FaceClusters] on real data. Skipped unless run with
- * `-PyinsuFaces=<export file> -PyinsuOut=<report dir> -PyinsuSame=1,2,3` (stored ids known to be
- * one person). The export comes from the pulled index DB, so no face data is ever committed.
+ * Offline quality harness for the production person pass ([FaceClusters.clusterSFace]). Skipped
+ * unless run with `-PyinsuFaces=<export file>`; the export comes from a pulled index DB
+ * (`tools/export_faces.py`), so no face data is ever committed.
+ *
+ * It reports the failures a user actually sees, and it is what any future threshold or merge-rule
+ * change has to be measured against:
+ *  - how long a person pass takes, because that cost is paid when the search page opens;
+ *  - how many "people" are single-face fragments, and how many albums that produces;
+ *  - whether two detections from one photo share a cluster, which is never allowed;
+ *  - how many same-outing face pairs (the strongest automatic positive signal in a personal
+ *    gallery) stay split, and how many of those are near-identical.
+ *
+ * `-PyinsuSame=1,2,3` marks stored ids the user confirmed to be one person.
  */
 class FaceClusterTuningTest {
 
@@ -42,114 +53,87 @@ class FaceClusterTuningTest {
         }
     }
 
-    private class Report(
-        val persons: Int,
-        val sameClusters: Int,
-        val largestShare: Double,
-        val mixed: List<String>,
-        val composition: List<String>,
-        val assignments: IntArray,
-    )
-
-    /** `same` lists stored ids that are one person; every other stored id is treated as a distinct person. */
-    private fun run(rows: List<Row>, same: Set<Int>, tuning: ClusterTuning): Report {
-        val result = FaceClusters.cluster(rows.map { it.face }, tuning = tuning)
-        val byCluster = rows.indices.groupBy { result.assignments[it] }
-        fun label(p: Int) = if (p in same) "p$p" else "p$p"
-        val target = rows.indices.filter { rows[it].storedPerson in same }
-        val parts = target.groupBy { result.assignments[it] }.values.sortedByDescending { it.size }
-        val mixed = mutableListOf<String>()
-        val composition = mutableListOf<String>()
-        for (members in byCluster.values.sortedByDescending { it.size }) {
-            val labels = members.groupingBy { label(rows[it].storedPerson) }.eachCount()
-            val text = labels.entries.sortedByDescending { it.value }.joinToString(" ") { "${it.key}:${it.value}" }
-            if (members.any { rows[it].storedPerson in same } || members.size >= 6) composition += "[${members.size}] $text"
-            val strong = labels.filterValues { it >= 3 }
-            if (strong.size >= 2 && strong.keys.any { it !in same.map { k -> "p$k" } }) {
-                mixed += strong.entries.joinToString("/", prefix = "[", postfix = "]") { "${it.key}:${it.value}" }
-            }
-        }
-        return Report(byCluster.size, parts.count { it.size >= 3 }, parts.first().size.toDouble() / target.size, mixed, composition, result.assignments)
+    private fun cosine(a: FloatArray, b: FloatArray): Float {
+        var dot = 0f
+        for (i in a.indices) dot += a[i] * b[i]
+        return dot
     }
 
-    private fun line(name: String, r: Report): String =
-        "$name -> persons=${r.persons} SAME clusters>=3faces=${r.sameClusters} largestShare=${"%.2f".format(r.largestShare)} mixed=${r.mixed.size} ${r.mixed.take(10)}\n      " +
-            r.composition.joinToString("\n      ")
-
-    @Test fun tuningReport() {
+    @Test fun sFaceQualityReport() {
         val path = System.getProperty("yinsu.faces") ?: ""
         val outDir = System.getProperty("yinsu.out") ?: ""
         assumeTrue("set -PyinsuFaces=<export> to run", path.isNotEmpty() && File(path).exists())
         val rows = load(path)
-        assertTrue(rows.size > 100)
+        assertTrue("Expected a real export", rows.size > 100)
         val same = (System.getProperty("yinsu.same") ?: "").split(',').mapNotNull { it.trim().toIntOrNull() }.toSet()
-        val sb = StringBuilder("faces=${rows.size} same=$same\n")
-
         val faces = rows.map { it.face }
-        val a = FaceClusters.cluster(faces).assignments
-        val b = FaceClusters.cluster(faces).assignments
-        sb.append("deterministic=").append(a.contentEquals(b)).append('\n')
 
-        val grid = buildList {
-            add("baseline (shipped defaults)" to ClusterTuning())
-            add("no fusion" to ClusterTuning(finalFusionThreshold = 0f))
-            for (fusion in listOf(0.72f, 0.60f, 0.56f, 0.52f)) add("fusion=" to ClusterTuning(finalFusionThreshold = fusion))
-        }
-        for ((name, tuning) in grid) sb.append(line(name, run(rows, same, tuning))).append('\n')
+        val started = System.nanoTime()
+        val assignments = FaceClusters.clusterSFace(faces).assignments
+        val millis = (System.nanoTime() - started) / 1_000_000L
+        assertTrue("the person pass must be deterministic", FaceClusters.clusterSFace(faces)
+            .assignments.contentEquals(assignments))
 
-        // Pairwise centroid similarity between the final clusters of the baseline, to calibrate fusion.
-        val base = run(rows, same, ClusterTuning())
-        fun norm(v: FloatArray): FloatArray {
-            val o = v.copyOf(); var n = 0f; for (x in o) n += x * x; n = kotlin.math.sqrt(n); if (n > 0f) for (i in o.indices) o[i] /= n; return o
-        }
-        val gl = rows.indices.groupBy { base.assignments!![it] }.values.filter { it.size >= 5 }
-        fun center(g: List<Int>): FloatArray {
-            val s = FloatArray(512)
-            for (i in g) { val e = norm(rows[i].face.embedding); for (d in 0 until s.size) s[d] += e[d] }
-            return norm(s)
-        }
-        fun tag(g: List<Int>) = g.groupingBy { "p${rows[it].storedPerson}" }.eachCount().maxByOrNull { it.value }!!.key + ":" + g.size
-        val pairs = mutableListOf<String>()
-        for (i in gl.indices) for (j in i + 1 until gl.size) {
-            val c = FaceClusters.cosine(center(gl[i]), center(gl[j]))
-            if (c >= 0.40f) pairs += "${"%.3f".format(c)} ${tag(gl[i])} ~ ${tag(gl[j])}"
-        }
-        sb.append("PAIRS baseline final clusters with centroid cos >= 0.40:\n   ").append(pairs.sortedDescending().joinToString("\n   ")).append('\n')
+        val clusters = assignments.indices.groupBy { assignments[it] }
+        val singletons = clusters.values.count { it.size == 1 }
+        val bigClusters = clusters.values.count { it.size >= 10 }
+        val albums = clusters.values.count { it.map { i -> rows[i].uri }.distinct().size >= 2 }
 
-        // Context-rescue terms for one stored fragment against the fused main clusters (clash flags not applied).
-        val fragLabel = (System.getProperty("yinsu.frag") ?: "").toIntOrNull()
-        if (fragLabel != null) {
-            val fused = run(rows, same, ClusterTuning(finalFusionThreshold = 0.65f)).assignments!!
-            val frag = rows.indices.filter { rows[it].storedPerson == fragLabel }
-            val fragUris = frag.map { rows[it].uri }.toSet()
-            val targets = rows.indices.filter { it !in frag }.groupBy { fused[it] }.values.filter { it.size >= 3 }
-            for (t in targets) {
-                val tUris = t.map { rows[it].uri }.toSet()
-                var shared = 0; var centroid = -1f; var ev = -1f; var cloth = -1f; var burst = -1f
-                val fc = FloatArray(512); val tc = FloatArray(512)
-                for (i in frag + t) { val e = norm(rows[i].face.embedding); val acc = if (i in frag) fc else tc; for (d in 0 until 512) acc[d] += e[d] }
-                centroid = FaceClusters.cosine(norm(fc), norm(tc))
-                for (i in frag) for (j in t) {
-                    if (rows[i].uri == rows[j].uri) shared++
-                    val a = rows[i].face; val b = rows[j].face
-                    val s = FaceClusters.cosine(norm(a.embedding), norm(b.embedding))
-                    if (FaceClusters.isSameEvent(a, b)) {
-                        if (s > ev) ev = s
-                        if (a.clothing != null && b.clothing != null) cloth = maxOf(cloth, ClothingDescriptor.similarity(a.clothing, b.clothing))
+        val sb = StringBuilder()
+        sb.append("faces=${rows.size} clusters=${clusters.size} clusteringMs=$millis\n")
+        sb.append("singletons=$singletons clustersWith>=10faces=$bigClusters albumsShown(>=2photos)=$albums\n")
+        // Two detections inside one photo are different people by definition, and duplicates are
+        // suppressed before indexing, so sharing a cluster is always a merge error.
+        sb.append("same-photo faces merged into one cluster: " +
+            "${clusters.values.sumOf { it.size - it.map { i -> rows[i].uri }.distinct().size }}\n")
+
+        // Faces from one outing (different photos, close in time) are the strongest automatic
+        // positive signal a personal gallery offers.
+        val ordered = rows.indices.sortedBy { rows[it].face.timeSec ?: 0L }
+        var pairs = 0
+        var merged = 0
+        var split = 0
+        var worstCosine = 0f
+        var worstPair: Pair<Int, Int>? = null
+        for (a in ordered.indices) {
+            for (b in a + 1 until minOf(a + 30, ordered.size)) {
+                val i = ordered[a]
+                val j = ordered[b]
+                val ti = rows[i].face.timeSec ?: continue
+                val tj = rows[j].face.timeSec ?: continue
+                if (abs(ti - tj) > FaceClusters.BURST_WINDOW_SEC || rows[i].uri == rows[j].uri) continue
+                pairs++
+                if (assignments[i] == assignments[j]) {
+                    merged++
+                } else {
+                    val c = cosine(rows[i].face.embedding, rows[j].face.embedding)
+                    if (c >= 0.60f) {
+                        split++
+                        if (c > worstCosine) {
+                            worstCosine = c
+                            worstPair = i to j
+                        }
                     }
-                    if (FaceClusters.isSameEvent(a, b, FaceClusters.BURST_WINDOW_SEC) && s > burst) burst = s
                 }
-                val score = maxOf(
-                    if (cloth >= 0.78f && maxOf(centroid, ev) >= 0.26f) maxOf(centroid, ev) + (cloth - 0.72f) * 0.65f else -1f,
-                    if (burst >= 0.34f) maxOf(centroid, burst) + 0.08f else -1f,
-                )
-                sb.append("RESCUE p$fragLabel(${frag.size}) -> cluster[${t.size}] sharedPhotos=$shared centroid=${"%.3f".format(centroid)} eventFace=${"%.3f".format(ev)} cloth=${"%.3f".format(cloth)} burstFace=${"%.3f".format(burst)} score=${"%.3f".format(score)}\n")
             }
+        }
+        sb.append(String.format("same-outing pairs=%d merged=%d (%.1f%%) splitWithCosine>=0.60=%d%n",
+            pairs, merged, 100.0 * merged / maxOf(pairs, 1), split))
+        worstPair?.let { (i, j) ->
+            sb.append(String.format("  worst unmerged pair cosine=%.3f clusterSizes=%dx%d quality=%.2f/%.2f%n",
+                worstCosine, clusters.getValue(assignments[i]).size, clusters.getValue(assignments[j]).size,
+                rows[i].face.quality, rows[j].face.quality))
+        }
+
+        if (same.isNotEmpty()) {
+            val ids = rows.indices.filter { rows[it].storedPerson in same }.map { assignments[it] }.toSet()
+            sb.append("user-confirmed same person (stored=$same) -> clusters=${ids.size} " +
+                "${if (ids.size == 1) "MERGED" else "SPLIT"}\n")
         }
 
         if (outDir.isNotEmpty()) {
             File(outDir).mkdirs()
-            File(outDir, "tuning-report.txt").writeText(sb.toString())
+            File(outDir, "sface-report.txt").writeText(sb.toString())
         }
         println(sb)
     }

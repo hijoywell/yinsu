@@ -133,4 +133,226 @@ class SFaceClustersTest {
         val faces = Array(512) { core("image-$it", unit) }
         assertEquals(1, cluster(*faces).personCount)
     }
+
+    @Test fun highConfidenceFragmentsOfSamePersonDoNotDeadlockEachOther() {
+        // Two fragments both ~0.78-0.80 close to the main anchor (and to each other) used to
+        // deadlock the 0.075 runner-up margin even though none of them ever co-occurred.
+        val anchor = floatArrayOf(1f, 0f, 0f)
+        val fragA = floatArrayOf(0.80f, 0.60f, 0f)
+        val fragB = floatArrayOf(0.78f, 0f, 0.6258f)
+        val result = cluster(
+            core("m1", anchor), core("m2", anchor), core("m3", anchor),
+            core("a1", fragA), core("a2", fragA),
+            core("b1", fragB), core("b2", fragB),
+        )
+        assertEquals(1, result.personCount)
+    }
+
+    @Test fun userMustLinkMergesDistinctClustersWithoutBreakingSamePhotoRule() {
+        val faces = listOf(
+            core("a1", front), core("a2", front),
+            core("b1", other), core("b2", other),
+        )
+        val merged = FaceClusters.clusterSFace(
+            faces,
+            mustLinks = listOf(("a1" to 0) to ("b1" to 0)),
+        )
+        assertEquals(1, merged.personCount)
+
+        // Same-photo faces still cannot merge even if linked.
+        val conflictFaces = listOf(core("same", front, idx = 0), core("same", other, idx = 1))
+        val conflict = FaceClusters.clusterSFace(
+            conflictFaces,
+            mustLinks = listOf(("same" to 0) to ("same" to 1)),
+        )
+        assertEquals(2, conflict.personCount)
+    }
+
+    @Test fun sameEventClothingRescuesModerateFaceFragment() {
+        val outfit = floatArrayOf(1f, 0f, 0f, 0f)
+        val occluded = floatArrayOf(0.50f, 0.866f, 0f)
+        val faces = listOf(
+            core("p1", front).copy(timeSec = 10_000L, clothing = outfit),
+            core("p2", front).copy(timeSec = 10_060L, clothing = outfit),
+            core("p3", front).copy(timeSec = 10_120L, clothing = outfit),
+            loose("p4", occluded).copy(timeSec = 10_180L, clothing = outfit),
+        )
+        val result = cluster(*faces.toTypedArray())
+        assertEquals(1, result.personCount)
+    }
+
+    @Test fun userCannotLinkKeepsSimilarPeopleSeparate() {
+        val nearTwin = floatArrayOf(0.95f, 0.3122f, 0f)
+        val faces = listOf(
+            core("a1", front), core("a2", front),
+            core("b1", nearTwin), core("b2", nearTwin),
+        )
+        // Without cannot-link these very close faces merge.
+        assertEquals(1, FaceClusters.clusterSFace(faces).personCount)
+
+        // With user cannot-link, they must stay separate even though they never shared a photo.
+        val separated = FaceClusters.clusterSFace(
+            faces,
+            cannotLinks = listOf(("a1" to 0) to ("b1" to 0)),
+        )
+        assertEquals(2, separated.personCount)
+        assertEquals(separated.assignments[0], separated.assignments[1])
+        assertEquals(separated.assignments[2], separated.assignments[3])
+        assertNotEquals(separated.assignments[0], separated.assignments[2])
+    }
+
+    @Test fun multiPrototypeAfterMustLinkPullsInMatchingLooseAppearance() {
+        val sunglasses = floatArrayOf(0f, 1f, 0f)
+        val thirdPerson = floatArrayOf(0f, 0f, 1f)
+        val faces = listOf(
+            core("bare1", front), core("bare2", front),
+            core("sun1", sunglasses), core("sun2", sunglasses),
+            // A loose sunglasses shot that is orthogonal to bare-face mean after averaging,
+            // plus an unrelated third person that must NOT get pulled in.
+            loose("sun3", floatArrayOf(0.05f, 0.9987f, 0f)),
+            core("other1", thirdPerson), core("other2", thirdPerson),
+        )
+        val merged = FaceClusters.clusterSFace(
+            faces,
+            mustLinks = listOf(("bare1" to 0) to ("sun1" to 0)),
+        )
+        assertEquals(2, merged.personCount)
+        assertEquals(merged.assignments[0], merged.assignments[2])
+        assertEquals(merged.assignments[0], merged.assignments[4])
+        assertNotEquals(merged.assignments[0], merged.assignments[5])
+    }
+
+    @Test fun establishedReconciliationMergesTwinAppearancesViaSharedConflictExemption() {
+        // Two lookalike sisters who appear together in both bare-headed and hatted photos:
+        // cos(A_bare, A_hat) = 0.667, cos(B_bare, B_hat) = 0.667,
+        // cos(A_bare, B_bare) = 0.613 (co-occurring), cos(A_bare, B_hat) = 0.280 (disamb = 0.387).
+        val sABare = floatArrayOf(0.80f, 0.44f, 0.408f, 0f)
+        val sBBare = floatArrayOf(0.80f, -0.44f, 0.408f, 0f)
+        val sAHat = floatArrayOf(0.80f, 0.44f, -0.408f, 0f)
+        val sBHat = floatArrayOf(0.80f, -0.44f, -0.408f, 0f)
+        val faces = buildList {
+            for (k in 0 until 5) {
+                add(core("bare-$k", sABare, idx = 0))
+                add(core("bare-$k", sBBare, idx = 1))
+                add(core("hat-$k", sAHat, idx = 0))
+                add(core("hat-$k", sBHat, idx = 1))
+            }
+        }
+        val result = cluster(*faces.toTypedArray())
+        assertEquals(2, result.personCount)
+        // Sister A bare == Sister A hat, Sister B bare == Sister B hat, and A != B.
+        assertEquals(result.assignments[0], result.assignments[2])
+        assertEquals(result.assignments[1], result.assignments[3])
+        assertNotEquals(result.assignments[0], result.assignments[1])
+    }
+
+    @Test fun establishedReconciliationRejectsLowSimilarityDifferentPeople() {
+        // Two different people (~0.50 normalized centroid cosine, different days) must NOT merge.
+        val faces = buildList {
+            for (k in 0 until 6) {
+                val a = FloatArray(14).apply { this[0] = 0.81f; this[2 + k] = 0.5864f }
+                val b = FloatArray(14).apply { this[0] = 0.81f * 0.54f; this[1] = 0.81f * 0.8417f; this[8 + k] = 0.5864f }
+                add(core("day1-$k", a).copy(timeSec = 10_000L + k * 60))
+                add(core("day2-$k", b).copy(timeSec = 200_000L + k * 60))
+            }
+        }
+        val result = cluster(*faces.toTypedArray())
+        assertEquals(2, result.personCount)
+    }
+
+    @Test fun establishedReconciliationMergesSamePersonAcrossDaysWhenUnambiguous() {
+        // Same person photographed on different days (e.g. daytime vs nighttime with clear glasses,
+        // ~0.60 normalized centroid cosine, zero competitors) merges automatically.
+        val faces = buildList {
+            for (k in 0 until 6) {
+                val a = FloatArray(14).apply { this[0] = 0.81f; this[2 + k] = 0.5864f }
+                val b = FloatArray(14).apply { this[0] = 0.81f * 0.65f; this[1] = 0.81f * 0.7599f; this[8 + k] = 0.5864f }
+                add(core("day1-$k", a).copy(timeSec = 10_000L + k * 60))
+                add(core("day2-$k", b).copy(timeSec = 200_000L + k * 60))
+            }
+        }
+        val result = cluster(*faces.toTypedArray())
+        assertEquals(1, result.personCount)
+    }
+
+    @Test fun establishedReconciliationMergesSameOutingOccludedSequence() {
+        // Same person wearing a hoodie/sunglasses during the same outing (~0.58 normalized centroid
+        // cosine, realistic intra-cluster variance so Pass 2 leaves them split, 0 competitors).
+        val faces = buildList {
+            for (k in 0 until 6) {
+                val bare = FloatArray(14).apply { this[0] = 0.81f; this[2 + k] = 0.5864f }
+                val hoodie = FloatArray(14).apply { this[0] = 0.81f * 0.63f; this[1] = 0.81f * 0.7766f; this[8 + k] = 0.5864f }
+                add(core("trip-a-$k", bare).copy(timeSec = 50_000L + k * 60))
+                add(core("trip-b-$k", hoodie).copy(timeSec = 51_000L + k * 60))
+            }
+        }
+        val result = cluster(*faces.toTypedArray())
+        assertEquals(1, result.personCount)
+    }
+
+    @Test fun establishedClothingRescueRespectsOutfitClash() {
+        val outfit = floatArrayOf(1f, 0f, 0f, 0f)
+        val personA = floatArrayOf(1f, 0f, 0f, 0f)
+        val personB = floatArrayOf(0.51f, 0.8602f, 0f, 0f)
+        val bystander = floatArrayOf(0f, 0f, 1f, 0f)
+        // A and bystander appear together wearing the same uniform -> outfit clash disables clothing boost.
+        val faces = buildList {
+            add(core("group-clash", personA, idx = 0).copy(timeSec = 60_000L, clothing = outfit))
+            add(core("group-clash", bystander, idx = 1).copy(timeSec = 60_000L, clothing = outfit))
+            for (k in 0 until 5) {
+                add(core("a-$k", personA).copy(timeSec = 60_100L + k * 60, clothing = outfit))
+                add(core("b-$k", personB).copy(timeSec = 60_500L + k * 60, clothing = outfit))
+            }
+        }
+        val result = cluster(*faces.toTypedArray())
+        assertNotEquals(result.assignments[0], result.assignments[3])
+    }
+
+    @Test fun sameDaySameCityContextBridgesSunglassesAndBareFaceWithoutFalseMergingDifferentCities() {
+        // Outdoor sunglasses vs evening clear-face (~0.49 normalized centroid cosine, 5h apart).
+        fun buildFaces(cityB: String, timeOffsetSec: Long) = buildList {
+            for (k in 0 until 6) {
+                val sun = FloatArray(14).apply { this[0] = 0.81f; this[2 + k] = 0.5864f }
+                val clear = FloatArray(14).apply {
+                    this[0] = 0.81f * 0.535f
+                    this[1] = 0.81f * 0.8448f
+                    this[8 + k] = 0.5864f
+                }
+                add(core("day-$k", sun).copy(timeSec = 50_000L + k * 60, city = "酒泉市"))
+                add(core("eve-$k", clear).copy(timeSec = 50_000L + timeOffsetSec + k * 60, city = cityB))
+            }
+        }
+        // Same day (5h) + same city -> merges into 1 person!
+        assertEquals(1, cluster(*buildFaces("酒泉市", 5L * 3600L).toTypedArray()).personCount)
+        // Different city on same day -> stays 2!
+        assertEquals(2, cluster(*buildFaces("深圳市", 5L * 3600L).toTypedArray()).personCount)
+        // Different day (> 16h) in same city -> stays 2!
+        assertEquals(2, cluster(*buildFaces("酒泉市", 30L * 3600L).toTypedArray()).personCount)
+    }
+
+    @Test fun postReconciliationMultiPrototypeRescuesLooseFacesRejectedDuringSplit() {
+        // Person A has two established appearances (8 bare + 8 hat = 16 photos, merged by
+        // established reconciliation); a loose face sitting right between bare and hat was
+        // rejected during Pass 3 on margin while bare and hat were separate, but attaches cleanly
+        // once they merge into one well-established person!
+        val bare = FloatArray(20).apply { this[0] = 0.81f }
+        val hat = FloatArray(20).apply { this[0] = 0.81f * 0.65f; this[1] = 0.81f * 0.7599f }
+        val faces = buildList {
+            for (k in 0 until 8) {
+                val a = bare.copyOf().apply { this[2 + k] = 0.5864f }
+                val b = hat.copyOf().apply { this[10 + k] = 0.5864f }
+                add(core("bare-$k", a).copy(timeSec = 10_000L + k * 60))
+                add(core("hat-$k", b).copy(timeSec = 20_000L + k * 60))
+            }
+            // Loose face equidistant to bare and hat (cos ~0.58 to each) + an unrelated stranger on dim 19.
+            val between = FloatArray(20).apply { this[0] = 0.56f; this[1] = 0.25f; this[18] = 0.79f }
+            val stranger = FloatArray(20).apply { this[19] = 1f }
+            add(loose("between", between))
+            add(loose("stranger", stranger))
+        }
+        val result = cluster(*faces.toTypedArray())
+        assertEquals(2, result.personCount)
+        assertEquals(result.assignments[0], result.assignments[16])
+        assertNotEquals(result.assignments[0], result.assignments[17])
+    }
 }

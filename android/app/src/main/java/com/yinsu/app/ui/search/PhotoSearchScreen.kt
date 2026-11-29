@@ -155,19 +155,135 @@ internal fun PhotoSearchScreen(
                 browsing -> Text("没有可搜索的本地照片", Modifier.align(Alignment.Center))
                 album == null && overview != null && query.isBlank() -> {
                     val section = home.firstOrNull { it.title == overview }
-                    if (section != null) OverviewPage(section, state.photos,
+                    if (section != null) OverviewPage(
+                        section = section,
+                        photos = state.photos,
+                        hiddenCount = if (section.title == "人物") state.hiddenFaceCount else 0,
+                        onRestoreHidden = vm::restoreHiddenPeople,
                         onBack = { overview = null },
-                        onSelect = { album = it; keyboard?.hide() })
+                        onSelect = { album = it; keyboard?.hide() },
+                    )
                     else TextButton({ overview = null }, Modifier.align(Alignment.Center)) { Text("返回搜索") }
                 }
                 else -> Column {
                     val results = state.results
-                    val heading = album?.let { id ->
-                        (state.albums + state.sections.flatMap { it.entries }).firstOrNull { it.id == id }?.let {
-                            if (it.id.startsWith("person_")) "人物 · ${it.title}" else it.title
-                        }
+                    val currentAlbumId = album
+                    val allEntries = state.albums + state.sections.flatMap { it.entries }
+                    val currentEntry = currentAlbumId?.let { id -> allEntries.firstOrNull { it.id == id } }
+                    val isPersonAlbum = currentAlbumId != null && currentAlbumId.startsWith("person_")
+                    val heading = currentEntry?.let {
+                        if (it.id.startsWith("person_")) "人物 · ${it.title}" else it.title
                     } ?: "搜索结果"
-                    Text(heading, Modifier.padding(horizontal = 20.dp, vertical = 12.dp), style = MaterialTheme.typography.titleLarge)
+                    var showRenameDialog by remember { mutableStateOf(false) }
+                    var showMergeDialog by remember { mutableStateOf(false) }
+                    var showHideDialog by remember { mutableStateOf(false) }
+                    var renameDraft by remember(currentAlbumId) {
+                        mutableStateOf(
+                            currentEntry?.title?.takeUnless { it.endsWith("张") }.orEmpty(),
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 8.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (currentAlbumId != null) {
+                            IconButton(onClick = { album = null }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                            }
+                        } else {
+                            Spacer(Modifier.width(12.dp))
+                        }
+                        Text(
+                            heading,
+                            Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        if (isPersonAlbum) {
+                            TextButton(onClick = { showRenameDialog = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Text("命名", style = MaterialTheme.typography.labelLarge)
+                            }
+                            TextButton(onClick = { showMergeDialog = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Text("合并", style = MaterialTheme.typography.labelLarge)
+                            }
+                            TextButton(onClick = { showHideDialog = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Text("不是人", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                    if (showRenameDialog && isPersonAlbum) {
+                        AlertDialog(
+                            onDismissRequest = { showRenameDialog = false },
+                            title = { Text("给人物命名") },
+                            text = {
+                                OutlinedTextField(
+                                    value = renameDraft,
+                                    onValueChange = { renameDraft = it },
+                                    singleLine = true,
+                                    placeholder = { Text("输入名字（留空清除）") },
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    vm.renamePerson(currentAlbumId!!, renameDraft)
+                                    showRenameDialog = false
+                                }) { Text("确定") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showRenameDialog = false }) { Text("取消") }
+                            },
+                        )
+                    }
+                    if (showMergeDialog && isPersonAlbum) {
+                        val otherPeople = state.sections.firstOrNull { it.title == "人物" }?.entries
+                            ?.filter { it.id.startsWith("person_") && it.id != currentAlbumId }
+                            .orEmpty()
+                        AlertDialog(
+                            onDismissRequest = { showMergeDialog = false },
+                            title = { Text("合并到哪位人物？") },
+                            text = {
+                                if (otherPeople.isEmpty()) {
+                                    Text("暂无其他可合并的人物")
+                                } else {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(3),
+                                        modifier = Modifier.heightIn(max = 320.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        items(otherPeople, key = { it.id }) { target ->
+                                            PersonCell(target, state.photos, Modifier.width(68.dp)) { targetId ->
+                                                vm.mergePersons(currentAlbumId!!, targetId)
+                                                showMergeDialog = false
+                                                album = null
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showMergeDialog = false }) { Text("取消") }
+                            },
+                        )
+                    }
+                    if (showHideDialog && isPersonAlbum) {
+                        AlertDialog(
+                            onDismissRequest = { showHideDialog = false },
+                            title = { Text("隐藏这个人物？") },
+                            text = { Text("这些人脸（例如玩偶、雕像或误检）将从人物列表中移除，不会删除原照片。可在人物“全部”页随时恢复。") },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    vm.hidePerson(currentAlbumId!!)
+                                    showHideDialog = false
+                                    album = null
+                                }) { Text("确认隐藏", color = MaterialTheme.colorScheme.error) }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showHideDialog = false }) { Text("取消") }
+                            },
+                        )
+                    }
                     if (results.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("没有找到匹配的照片") }
                     else LazyVerticalGrid(GridCells.Fixed(4), contentPadding = PaddingValues(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -331,6 +447,8 @@ private fun EntryCard(entry: PhotoTimeAlbum, photos: Map<String, MediaItem>, mod
 private fun OverviewPage(
     section: SearchHomeSection,
     photos: Map<String, MediaItem>,
+    hiddenCount: Int,
+    onRestoreHidden: () -> Unit,
     onBack: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
@@ -338,6 +456,11 @@ private fun OverviewPage(
         Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
             Text(section.title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            if (hiddenCount > 0) {
+                TextButton(onClick = onRestoreHidden, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Text("恢复已隐藏($hiddenCount)", style = MaterialTheme.typography.labelLarge)
+                }
+            }
         }
         val people = section.title == "人物"
         val tags = section.title == "智能分类"

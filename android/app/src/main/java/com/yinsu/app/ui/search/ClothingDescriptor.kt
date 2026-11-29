@@ -39,7 +39,7 @@ internal object ClothingDescriptor {
         val cx = face.centerX
         var left = (cx - bw * 0.85f).toInt()
         var right = (cx + bw * 0.85f).toInt()
-        val top = (face.bottom + bh * 0.35f).toInt()
+        val top = (face.bottom + bh * 0.30f).toInt()
         val bottom = (face.bottom + bh * 1.80f).toInt()
 
         for (other in allFaces) {
@@ -56,8 +56,8 @@ internal object ClothingDescriptor {
         val y0 = top.coerceIn(0, imgH)
         val x1 = right.coerceIn(x0, imgW)
         val y1 = bottom.coerceIn(y0, imgH)
-        if (x1 - x0 < (bw * 0.45f).toInt().coerceAtLeast(16)) return null
-        if (y1 - y0 < (bh * 0.45f).toInt().coerceAtLeast(16)) return null
+        if (x1 - x0 < (bw * 0.40f).toInt().coerceAtLeast(12)) return null
+        if (y1 - y0 < (bh * 0.25f).toInt().coerceAtLeast(12)) return null
         return IntRect(x0, y0, x1, y1)
     }
 

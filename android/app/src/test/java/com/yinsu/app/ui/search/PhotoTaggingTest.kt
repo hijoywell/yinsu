@@ -236,7 +236,9 @@ class PhotoTaggingTest {
             covers = emptyMap(), minPhotos = 2, showUnclustered = true,
         ).single().entries
         assertEquals(listOf("person_0", UNCLUSTERED_FACES), entries.map { it.id })
-        assertEquals(setOf("b", "c"), entries.last().paths.toSet())
+        // "b" already belongs to recognized person_0 (e.g. passerby behind a family member);
+        // only truly uncategorized photo "c" stays in UNCLUSTERED_FACES.
+        assertEquals(setOf("c"), entries.last().paths.toSet())
     }
 
     @Test fun personSectionsFilterSingletonsAndKeepUniqueIds() {

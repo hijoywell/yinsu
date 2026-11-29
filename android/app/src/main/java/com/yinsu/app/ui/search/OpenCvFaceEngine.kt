@@ -18,6 +18,7 @@ import java.io.File
 import java.io.InputStream
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.util.concurrent.ArrayBlockingQueue
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ceil
@@ -43,34 +44,64 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
     data class Encoding(val embedding: FloatArray, val sharpness: Float)
     data class Face(val detection: Detection, val encoding: Encoding?)
 
-    // The OpenCV DNN wrappers mutate input size and network state during inference.
-    private val inferenceLock = Any()
+    // Each OpenCV DNN wrapper mutates input size and network state during inference, so we keep a
+    // small pool of independent workers instead of serializing the whole prefetch pipeline behind
+    // one global lock. YuNet is only ~230 KB; SFace is created lazily only when a worker encodes.
+    private class Worker(
+        private val yunetPath: String,
+        private val sfacePath: () -> String,
+    ) {
+        val detector: FaceDetectorYN by lazy {
+            FaceDetectorYN.create(yunetPath, "", Size(320.0, 320.0), HINT_SCORE, 0.3f, 5000)
+        }
+        val recognizer: FaceRecognizerSF by lazy {
+            FaceRecognizerSF.create(sfacePath(), "")
+        }
+    }
+
     private val nativeReady by lazy {
         check(OpenCVLoader.initLocal()) { "Unable to load the bundled OpenCV runtime" }
         Core.setNumThreads(2)
     }
-    private val detector by lazy {
-        FaceDetectorYN.create(modelFile(YUNET_MODEL, YUNET_SHA), "", Size(320.0, 320.0), 0.80f, 0.3f, 5000)
+    private val yunetModelPath by lazy { modelFile(YUNET_MODEL, YUNET_SHA) }
+    private val sfaceModelPath by lazy { modelFile(SFACE_MODEL, SFACE_SHA) }
+    private val workers by lazy {
+        nativeReady
+        ArrayBlockingQueue<Worker>(WORKER_COUNT).apply {
+            repeat(WORKER_COUNT) { add(Worker(yunetModelPath) { sfaceModelPath }) }
+        }
     }
-    private val recognizer by lazy { FaceRecognizerSF.create(modelFile(SFACE_MODEL, SFACE_SHA), "") }
 
     /** A completed call with no faces means detection ran successfully; native/model failures throw. */
     fun analyze(
         bitmap: Bitmap,
         checkActive: () -> Unit = {},
         shouldEncode: (Detection) -> Boolean = { false },
-    ): List<Face> = synchronized(inferenceLock) {
+    ): List<Face> {
         checkActive()
-        try {
-            nativeReady
+        val worker = try {
+            workers.take()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+        }
+        return try {
+            checkActive()
             withBgr(bitmap) { image ->
-                detect(image, checkActive).map { face ->
+                ScanTiming.measured(ScanTiming.DETECT) { detect(worker.detector, image, checkActive) }.map { face ->
                     checkActive()
-                    Face(face, if (shouldEncode(face)) encode(image, face) else null)
+                    Face(
+                        face,
+                        if (shouldEncode(face)) ScanTiming.measured(ScanTiming.ENCODE) {
+                            encode(worker.recognizer, image, face)
+                        } else null,
+                    )
                 }
             }
         } catch (failure: LinkageError) {
             throw IllegalStateException("OpenCV face runtime or JNI bindings unavailable", failure)
+        } finally {
+            workers.put(worker)
         }
     }
 
@@ -96,26 +127,38 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
         }
     }
 
-    private fun detect(image: Mat, checkActive: () -> Unit): List<Detection> {
+    private fun detect(detector: FaceDetectorYN, image: Mat, checkActive: () -> Unit): List<Detection> {
         val full = Rect(0, 0, image.cols(), image.rows())
-        val found = detectRegion(image, full, FULL_INPUT_PX).toMutableList()
-        // The full frame keeps large faces intact. For wide, high-resolution or group-like shots,
-        // overlapping regions recover small faces lost when the full frame is downsampled.
-        val largePortrait = found.size == 1 && full.width() <= full.height() &&
-            found[0].box.width() >= full.width() * 0.40f && found[0].box.height() >= full.height() * 0.30f
-        if (!largePortrait && max(full.width(), full.height()) >= TILE_TRIGGER_PX) {
+        val fullPass = detectRegion(detector, image, full, FULL_INPUT_PX)
+        val confirmed = fullPass.filter { it.confidence >= CONFIDENT_SCORE }
+        val marginalHints = fullPass.size - confirmed.size
+        val found = confirmed.toMutableList()
+        // The full frame keeps large faces intact. Overlapping tile passes cost up to four extra
+        // detections per photo, so they run only when the full-frame pass shows evidence of small
+        // or group faces (a near-miss hint, a small face, or multiple people in frame).
+        if (needsTilePasses(
+                imageWidth = full.width(),
+                imageHeight = full.height(),
+                faceMinSides = confirmed.map { min(it.box.width(), it.box.height()) },
+                marginalHints = marginalHints,
+            )
+        ) {
             for ((left, right) in tileSpans(full.width())) {
                 for ((top, bottom) in tileSpans(full.height())) {
                     checkActive()
-                    found += detectRegion(image, Rect(left, top, right, bottom), TILE_INPUT_PX)
+                    found += detectRegion(detector, image, Rect(left, top, right, bottom), TILE_INPUT_PX)
+                        .filter { it.confidence >= CONFIDENT_SCORE }
                 }
             }
         }
-        val kept = mutableListOf<Detection>()
-        for (candidate in found.sortedByDescending { it.confidence }) {
-            if (kept.none { intersectionOverUnion(it.box, candidate.box) >= CROSS_PASS_NMS }) kept += candidate
-        }
-        return kept
+        val survivors = keptDetectionIndices(
+            boxes = found.map { PxBox(it.box.left, it.box.top, it.box.right, it.box.bottom) },
+            confidences = found.map { it.confidence },
+            landmarkRows = found.map { it.row },
+            iouLimit = CROSS_PASS_NMS,
+            eyeLimit = CROSS_PASS_EYE_LIMIT,
+        )
+        return survivors.map { found[it] }
     }
 
     private fun tileSpans(length: Int): List<Pair<Int, Int>> {
@@ -124,7 +167,7 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
         return listOf(0 to length / 2 + overlap, length / 2 - overlap to length)
     }
 
-    private fun detectRegion(image: Mat, region: Rect, maxInputPx: Int): List<Detection> {
+    private fun detectRegion(detector: FaceDetectorYN, image: Mat, region: Rect, maxInputPx: Int): List<Detection> {
         val roi = image.submat(region.top, region.bottom, region.left, region.right)
         val resized = Mat()
         val rows = Mat()
@@ -196,35 +239,42 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
         return Detection(box, row[14], yaw, pitch, row)
     }
 
-    private fun intersectionOverUnion(a: Rect, b: Rect): Float {
-        val intersection = max(0, min(a.right, b.right) - max(a.left, b.left)).toFloat() *
-            max(0, min(a.bottom, b.bottom) - max(a.top, b.top))
-        return intersection / (a.width().toFloat() * a.height() + b.width().toFloat() * b.height() - intersection)
-    }
-
-    private fun encode(bgr: Mat, face: Detection): Encoding {
+    private fun encode(recognizer: FaceRecognizerSF, bgr: Mat, face: Detection): Encoding {
         val row = Mat(1, ROW_SIZE, CvType.CV_32FC1)
         val aligned = Mat()
+        val flipped = Mat()
         val features = Mat()
+        val flippedFeatures = Mat()
         try {
             check(row.put(0, 0, face.row) == ROW_SIZE * Float.SIZE_BYTES)
             recognizer.alignCrop(bgr, row, aligned)
             check(aligned.cols() == 112 && aligned.rows() == 112) { "Unexpected SFace alignment output" }
-            recognizer.feature(aligned, features)
-            check(features.total() == EMBEDDING_SIZE.toLong() && features.type() == CvType.CV_32FC1) {
-                "Unexpected SFace embedding shape"
-            }
-            val embedding = FloatArray(EMBEDDING_SIZE)
-            check(features.get(0, 0, embedding) == EMBEDDING_SIZE * Float.SIZE_BYTES) { "Incomplete SFace output" }
-            val norm = sqrt(embedding.sumOf { it.toDouble() * it })
-            check(norm.isFinite() && norm > 0.0) { "Invalid SFace embedding" }
-            for (i in embedding.indices) embedding[i] = (embedding[i] / norm).toFloat()
-            return Encoding(embedding, sharpness(aligned))
+            val originalEmbedding = extractUnitEmbedding(recognizer, aligned, features)
+            // Horizontal flip TTA reduces pose/lighting asymmetry noise on angled and half-lit faces.
+            Core.flip(aligned, flipped, 1)
+            val flippedEmbedding = extractUnitEmbedding(recognizer, flipped, flippedFeatures)
+            val combined = combineFlipEmbeddings(originalEmbedding, flippedEmbedding)
+            return Encoding(combined, sharpness(aligned))
         } finally {
+            flippedFeatures.release()
             features.release()
+            flipped.release()
             aligned.release()
             row.release()
         }
+    }
+
+    private fun extractUnitEmbedding(recognizer: FaceRecognizerSF, aligned: Mat, features: Mat): FloatArray {
+        recognizer.feature(aligned, features)
+        check(features.total() == EMBEDDING_SIZE.toLong() && features.type() == CvType.CV_32FC1) {
+            "Unexpected SFace embedding shape"
+        }
+        val embedding = FloatArray(EMBEDDING_SIZE)
+        check(features.get(0, 0, embedding) == EMBEDDING_SIZE * Float.SIZE_BYTES) { "Incomplete SFace output" }
+        val norm = sqrt(embedding.sumOf { it.toDouble() * it })
+        check(norm.isFinite() && norm > 0.0) { "Invalid SFace embedding" }
+        for (i in embedding.indices) embedding[i] = (embedding[i] / norm).toFloat()
+        return embedding
     }
 
     private fun sharpness(aligned: Mat): Float {
@@ -278,15 +328,60 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
 
     companion object {
         const val EMBEDDING_SIZE = 128
+        private const val WORKER_COUNT = 2
         private const val ROW_SIZE = 15
         private const val FULL_INPUT_PX = 640
         private const val TILE_TRIGGER_PX = 900
         private const val TILE_INPUT_PX = 832
         private const val CROSS_PASS_NMS = 0.35f
+        private const val CROSS_PASS_EYE_LIMIT = 0.6f
         private const val MIN_DETECTION_PX = 20
+        private const val CONFIDENT_SCORE = 0.80f
+        private const val HINT_SCORE = 0.55f
         private const val YUNET_MODEL = "face_detection_yunet_2023mar.onnx"
         private const val SFACE_MODEL = "face_recognition_sface_2021dec.onnx"
         private const val YUNET_SHA = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
         private const val SFACE_SHA = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
     }
+}
+
+/**
+ * Decides whether overlapping 2x2 tile passes are worth running for a photo.
+ *
+ * Tile passes cost up to four extra YuNet inferences, so they only run when the full-frame pass
+ * indicates there may be small/group faces to recover: a marginal near-miss hint, multiple faces
+ * already in frame, or a face close to the full-frame resolution limit.
+ */
+internal fun needsTilePasses(
+    imageWidth: Int,
+    imageHeight: Int,
+    faceMinSides: List<Int>,
+    marginalHints: Int,
+    triggerPx: Int = 900,
+    smallFacePx: Int = 72,
+): Boolean {
+    if (maxOf(imageWidth, imageHeight) < triggerPx) return false
+    if (marginalHints > 0) return true
+    if (faceMinSides.isEmpty()) return false
+    if (faceMinSides.size >= 2) return true
+    return faceMinSides.min() < smallFacePx
+}
+
+/**
+ * Averages L2-normalized original and horizontally flipped face embeddings and re-normalizes.
+ * Falls back to [original] if the sum cancels out (antipodal / degenerate input).
+ */
+internal fun combineFlipEmbeddings(original: FloatArray, flipped: FloatArray): FloatArray {
+    require(original.size == flipped.size) { "Mismatched embedding dimensions" }
+    val out = FloatArray(original.size)
+    var squares = 0.0
+    for (i in out.indices) {
+        val sum = original[i] + flipped[i]
+        out[i] = sum
+        squares += sum.toDouble() * sum
+    }
+    val norm = sqrt(squares)
+    if (!norm.isFinite() || norm <= 1e-6) return original.copyOf()
+    for (i in out.indices) out[i] = (out[i] / norm).toFloat()
+    return out
 }

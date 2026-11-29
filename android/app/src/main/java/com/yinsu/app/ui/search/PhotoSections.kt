@@ -55,6 +55,7 @@ internal const val UNCLUSTERED_FACES = "unclustered_faces"
 internal fun personSections(
     people: Map<Int, List<String>>,
     covers: Map<Int, String?>,
+    names: Map<Int, String> = emptyMap(),
     minPhotos: Int? = null,
     showUnclustered: Boolean = false,
 ): List<PhotoAlbumSection> {
@@ -68,20 +69,32 @@ internal fun personSections(
         largest >= 15 -> 3
         else -> 2
     }
-    val recurring = deduped.filter { it.second.size >= threshold }
+    val recurring = deduped.filter { it.second.size >= threshold || idHasName(it.first, names) }
     val visible = if (showUnclustered) recurring else recurring.ifEmpty {
         deduped.filter { it.second.size >= 2 }.ifEmpty { deduped.take(10) }
     }
     val entries = visible.map { (id, unique, cover) ->
-        PhotoTimeAlbum("${unique.size}张", unique, emptySet(), cover, id = "person_$id")
+        val customName = names[id]?.trim()?.takeIf { it.isNotEmpty() }
+        val title = customName ?: "${unique.size}张"
+        val aliases = if (customName != null) setOf(customName) else emptySet()
+        PhotoTimeAlbum(title, unique, aliases, cover, id = "person_$id")
     }.toMutableList()
     if (showUnclustered) {
-        val uncertain = deduped.filter { it.second.size < threshold }
-        val paths = uncertain.flatMap { it.second }.distinct()
+        val visibleIds = visible.mapTo(HashSet()) { it.first }
+        val visiblePaths = visible.flatMapTo(HashSet()) { it.second }
+        val uncertain = deduped.filter { it.first !in visibleIds }
+        // Exclude photos that already belong to a recognized person (typically a family shot with
+        // a blurry passerby in the background) so "待归类" only surfaces truly uncategorized photos.
+        val paths = uncertain.flatMap { it.second }.asSequence().filter { it !in visiblePaths }.distinct().toList()
+        val pathSet = paths.toHashSet()
+        val cover = uncertain.firstOrNull { (_, uPaths, c) -> c != null && uPaths.any { it in pathSet } }?.third
+            ?: uncertain.firstNotNullOfOrNull { it.third }
         if (paths.isNotEmpty()) entries += PhotoTimeAlbum(
-            "未归类人脸", paths, setOf("未归类人脸"), uncertain.firstNotNullOfOrNull { it.third },
+            "未归类人脸", paths, setOf("未归类人脸"), cover,
             id = UNCLUSTERED_FACES,
         )
     }
     return listOf(PhotoAlbumSection("人物", entries))
 }
+
+private fun idHasName(id: Int, names: Map<Int, String>): Boolean = !names[id].isNullOrBlank()

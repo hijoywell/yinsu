@@ -53,7 +53,7 @@ class OpenCvFaceEngineTest {
             val indexed = output.indexed.single()
             crop = File(indexed.crop)
             assertTrue(crop.isFile && crop.length() > 0L)
-            assertNull(indexed.clothing)
+            indexed.clothing?.let { assertEquals(ClothingDescriptor.DIM, it.size) }
             val embedding = indexed.embedding
             assertEquals(OpenCvFaceEngine.EMBEDDING_SIZE, embedding.size)
             assertTrue(embedding.all { it.isFinite() })

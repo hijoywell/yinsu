@@ -5,7 +5,9 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.yinsu.app.BuildConfig
 import com.yinsu.app.data.local.LocalPhotoSearchIndex
+import com.yinsu.app.data.local.ScanWrite
 import com.yinsu.app.domain.model.MediaItem
 import com.yinsu.app.domain.repository.MediaRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -14,15 +16,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 
 internal data class PhotoSearchState(
@@ -31,6 +37,7 @@ internal data class PhotoSearchState(
     val sectionProgress: Boolean = false,
     val faceScanned: Int = 0,
     val faceScanFailures: Int = 0,
+    val hiddenFaceCount: Int = 0,
     val photos: Map<String, MediaItem> = emptyMap(),
     val results: List<MediaItem> = emptyList(),
     val loading: Boolean = true,
@@ -40,8 +47,11 @@ internal data class PhotoSearchState(
 private data class ClusterResult(
     val photos: Map<Int, List<String>>,
     val covers: Map<Int, String>,
+    val names: Map<Int, String>,
     val reassignments: List<Triple<String, Int, Int>>,
     val coverChoices: Map<Int, CoverChoice?>,
+    val personSections: List<PhotoAlbumSection>,
+    val topCrops: Map<Int, List<String>>,
 )
 
 /** [prior] is the size of the face's previous group: it decides whose cover survives a merge. */
@@ -90,8 +100,17 @@ internal class PhotoSearchViewModel @Inject constructor(
     private var albumId: String? = null
     /** (uri, idx) of the face pinned as each person's cover; see [resolveCovers]. */
     private var pinned: MutableSet<Pair<String, Int>> = mutableSetOf()
+    /** Latest personId -> member face keys, used by rename / merge / hide actions. */
+    private var personMembers: Map<Int, List<Pair<String, Int>>> = emptyMap()
+    private var personAnchors: Map<Int, Pair<String, Int>> = emptyMap()
 
-    fun refresh(granted: Boolean, debounce: Boolean = false, fullAccess: Boolean = true, retryScan: Boolean = false) {
+    fun refresh(
+        granted: Boolean,
+        debounce: Boolean = false,
+        fullAccess: Boolean = true,
+        retryScan: Boolean = false,
+        forceRecluster: Boolean = false,
+    ) {
         refreshJob?.cancel()
         if (!granted) {
             searchJob?.cancel()
@@ -108,7 +127,7 @@ internal class PhotoSearchViewModel @Inject constructor(
                 val current = _state.value
                 val sameScope = lastFullAccess == fullAccess && list.size == current.photos.size &&
                     list.all { current.photos[it.path] == it }
-                if (!retryScan && !current.loading && !current.error && sameScope &&
+                if (!retryScan && !forceRecluster && !current.loading && !current.error && sameScope &&
                     (classifyJob?.isActive == true || (!current.sectionProgress && current.faceScanFailures == 0))
                 ) return@launch
                 classifyJob?.cancelAndJoin()
@@ -129,10 +148,11 @@ internal class PhotoSearchViewModel @Inject constructor(
                     sections = if (photos.isEmpty()) emptyList() else previous.sections,
                     sectionProgress = photos.isNotEmpty(),
                     faceScanned = if (sameScope) previous.faceScanned else 0,
+                    hiddenFaceCount = previous.hiddenFaceCount,
                     results = previous.results.mapNotNull { photos[it.path] },
                 )
                 filter(query, albumId)
-                startClassification(list, fullAccess)
+                startClassification(list, fullAccess, forceRecluster)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -142,11 +162,57 @@ internal class PhotoSearchViewModel @Inject constructor(
         }
     }
 
-    private fun startClassification(list: List<MediaItem>, fullAccess: Boolean) {
+    fun renamePerson(personAlbumId: String, name: String) {
+        val pid = parsePersonId(personAlbumId) ?: return
+        val members = personMembers[pid].orEmpty()
+        val anchor = personAnchors[pid] ?: members.firstOrNull() ?: return
+        viewModelScope.launch {
+            index.setPersonName(members, anchor, name)
+            refresh(granted = true, fullAccess = lastFullAccess ?: true, forceRecluster = true)
+        }
+    }
+
+    fun mergePersons(sourceAlbumId: String, targetAlbumId: String) {
+        val srcId = parsePersonId(sourceAlbumId) ?: return
+        val tgtId = parsePersonId(targetAlbumId) ?: return
+        if (srcId == tgtId) return
+        val srcAnchor = personAnchors[srcId] ?: personMembers[srcId]?.firstOrNull() ?: return
+        val tgtAnchor = personAnchors[tgtId] ?: personMembers[tgtId]?.firstOrNull() ?: return
+        viewModelScope.launch {
+            index.addMustLink(tgtAnchor, srcAnchor)
+            refresh(granted = true, fullAccess = lastFullAccess ?: true, forceRecluster = true)
+        }
+    }
+
+    fun hidePerson(personAlbumId: String) {
+        val pid = parsePersonId(personAlbumId) ?: return
+        val members = personMembers[pid].orEmpty()
+        if (members.isEmpty()) return
+        viewModelScope.launch {
+            index.ignoreFaces(members)
+            refresh(granted = true, fullAccess = lastFullAccess ?: true, forceRecluster = true)
+        }
+    }
+
+    fun restoreHiddenPeople() {
+        viewModelScope.launch {
+            index.clearIgnoredFaces()
+            refresh(granted = true, fullAccess = lastFullAccess ?: true, forceRecluster = true)
+        }
+    }
+
+    private fun parsePersonId(id: String): Int? =
+        if (id.startsWith("person_")) id.removePrefix("person_").toIntOrNull() else null
+
+    private fun startClassification(list: List<MediaItem>, fullAccess: Boolean, forceRecluster: Boolean = false) {
         if (classifyJob?.isActive == true) return
         classifyJob = viewModelScope.launch {
             val stored = index.scanState()
             pinned = index.pinnedCovers().toMutableSet()
+            val ignored = index.ignoredFaces()
+            val mustLinks = index.mustLinks()
+            val cannotLinks = index.cannotLinks()
+            val customNames = index.personNames()
             val tags = HashMap<PhotoTag, MutableSet<String>>()
             val places = HashMap<String, MutableSet<String>>()
             fun apply(path: String, city: String?, found: Set<PhotoTag>) {
@@ -157,26 +223,29 @@ internal class PhotoSearchViewModel @Inject constructor(
             var failures = 0
 
             val authorizedPaths = list.mapTo(HashSet()) { it.path }
-            val tracked = index.allFaces().asSequence().filter { it.uri in authorizedPaths }.mapTo(mutableListOf()) { face ->
-                MutableFace(
-                    uri = face.uri,
-                    idx = face.idx,
-                    embedding = face.embedding,
-                    crop = face.crop,
-                    area = face.area,
-                    quality = face.quality,
-                    isCore = face.isCore,
-                    clothing = face.clothing,
-                    timeSec = face.timeSec,
-                    lat = face.lat,
-                    lon = face.lon,
-                    person = face.person,
-                )
-            }
+            val tracked = index.allFaces().asSequence()
+                .filter { it.uri in authorizedPaths && (it.uri to it.idx) !in ignored }
+                .mapTo(mutableListOf()) { face ->
+                    MutableFace(
+                        uri = face.uri,
+                        idx = face.idx,
+                        embedding = face.embedding,
+                        crop = face.crop,
+                        area = face.area,
+                        quality = face.quality,
+                        isCore = face.isCore,
+                        clothing = face.clothing,
+                        timeSec = face.timeSec,
+                        lat = face.lat,
+                        lon = face.lon,
+                        city = face.city,
+                        person = face.person,
+                    )
+                }
 
-            suspend fun buildAndPublish(finished: Boolean, persistClusters: Boolean) {
+            suspend fun buildAndPublish(finished: Boolean, persistClusters: Boolean, reuseStored: Boolean = false) {
                 val pins = pinned.toSet()
-                val (personPhotos, personCovers, updates, coverChoices) = withContext(Dispatchers.Default) {
+                val result = withContext(Dispatchers.Default) {
                     val clusterInput = tracked.map {
                         ClusterFace(
                             uri = it.uri,
@@ -187,22 +256,43 @@ internal class PhotoSearchViewModel @Inject constructor(
                             timeSec = it.timeSec,
                             lat = it.lat,
                             lon = it.lon,
+                            city = it.city,
                             clothing = it.clothing,
                         )
                     }
-                    val clustered = FaceClusters.clusterSFace(clusterInput)
+                    // Re-entering the page with a finished index already has every face assigned, so
+                    // re-running the quadratic person pass would only reproduce the stored answer.
+                    val assignments = if (reuseStored) {
+                        if (BuildConfig.DEBUG) Log.i("YinsuSearch", "person pass: reused ${tracked.size} stored assignments")
+                        IntArray(tracked.size) { tracked[it].person }
+                    } else {
+                        val started = System.nanoTime()
+                        val clustered = FaceClusters.clusterSFace(clusterInput, mustLinks, cannotLinks).assignments
+                        if (BuildConfig.DEBUG) Log.i("YinsuSearch",
+                            "person pass: clustered ${tracked.size} faces into " +
+                                "${clustered.toSet().size} people in " +
+                                "${(System.nanoTime() - started) / 1_000_000L}ms")
+                        clustered
+                    }
                     // Taken before the reassignment loop below overwrites face.person.
                     val previousSize = tracked.groupingBy { it.person }.eachCount()
                     val photosMap = HashMap<Int, MutableList<String>>()
+                    val membersByPerson = HashMap<Int, MutableList<Pair<String, Int>>>()
+                    val namesMap = HashMap<Int, String>()
                     val sums = HashMap<Int, FloatArray>()
                     val changed = mutableListOf<Triple<String, Int, Int>>()
                     tracked.forEachIndexed { i, face ->
-                        val person = clustered.assignments[i]
+                        val person = assignments[i]
                         if (persistClusters && person != face.person) {
                             face.person = person
                             changed.add(Triple(face.uri, face.idx, person))
                         }
                         photosMap.getOrPut(person) { mutableListOf() }.add(face.uri)
+                        val key = face.uri to face.idx
+                        membersByPerson.getOrPut(person) { mutableListOf() }.add(key)
+                        if (person !in namesMap) {
+                            customNames[key]?.let { namesMap[person] = it }
+                        }
                         val sum = sums.getOrPut(person) { FloatArray(face.embedding.size) }
                         for (d in face.embedding.indices) sum[d] += face.embedding[d]
                     }
@@ -214,7 +304,7 @@ internal class PhotoSearchViewModel @Inject constructor(
                     }
                     val members = HashMap<Int, MutableList<CoverCandidate>>()
                     tracked.forEachIndexed { i, face ->
-                        val person = clustered.assignments[i]
+                        val person = assignments[i]
                         val centSim = centroids[person]?.let { FaceClusters.cosine(face.embedding, it) } ?: 0f
                         val coreBonus = if (face.isCore) 0.15f else 0f
                         members.getOrPut(person) { mutableListOf() }.add(
@@ -226,17 +316,90 @@ internal class PhotoSearchViewModel @Inject constructor(
                         )
                     }
                     val choices = members.mapValues { (_, faces) -> resolveCovers(faces, pins) }
+                    personMembers = membersByPerson.mapValues { it.value.toList() }
+                    personAnchors = members.mapNotNull { (pid, cands) ->
+                        val chosen = choices[pid]?.pin?.firstOrNull()
+                            ?: cands.maxByOrNull { it.score }?.let { it.uri to it.idx }
+                        chosen?.let { pid to it }
+                    }.toMap()
+                    val personPhotos = photosMap.mapValues { it.value.toList() }
+                    val personCovers = choices.mapNotNull { (person, choice) -> choice?.let { person to it.crop } }.toMap()
+                    val topCrops = members.mapValues { (_, cands) ->
+                        cands.sortedByDescending { it.score }.mapNotNull { it.crop }.take(3)
+                    }
+                    val builtPersonSections = personSections(personPhotos, personCovers, namesMap, showUnclustered = true)
                     ClusterResult(
-                        photosMap.mapValues { it.value.toList() },
-                        choices.mapNotNull { (person, choice) -> choice?.let { person to it.crop } }.toMap(),
+                        personPhotos,
+                        personCovers,
+                        namesMap,
                         changed,
                         choices,
+                        builtPersonSections,
+                        topCrops,
                     )
                 }
+                val (personPhotos, personCovers, personNames, updates, coverChoices, builtPersonSections, topCrops) = result
+                var finalPersonSections = builtPersonSections
+                val autoDeletedSet = HashSet<Pair<String, Int>>()
+                if (finished && persistClusters && !reuseStored && fullAccess) {
+                    val autoDeleted = mutableListOf<Pair<String, Int>>()
+                    val dropPersonIds = HashSet<Int>()
+                    val visiblePersonIds = HashSet<Int>()
+                    for (entry in builtPersonSections.firstOrNull()?.entries.orEmpty()) {
+                        val pid = parsePersonId(entry.id) ?: continue
+                        visiblePersonIds.add(pid)
+                        if (pid in personNames || entry.paths.size > 15) continue
+                        val crops = topCrops[pid].orEmpty()
+                        if (tagger.isNonHumanCropCluster(crops)) {
+                            dropPersonIds.add(pid)
+                            autoDeleted.addAll(personMembers[pid].orEmpty())
+                        }
+                    }
+                    // Also audit unclustered faces (e.g. museum statues, paintings, pottery, busts)
+                    // once after a clustering pass without touching any established person cluster.
+                    val unclusteredToAudit = tracked.filter { face ->
+                        face.person !in visiblePersonIds && !face.crop.isNullOrEmpty()
+                    }
+                    for (face in unclusteredToAudit) {
+                        val cropPath = face.crop ?: continue
+                        if (tagger.isNonHumanCrop(cropPath)) {
+                            autoDeleted.add(face.uri to face.idx)
+                        }
+                    }
+                    if (autoDeleted.isNotEmpty()) {
+                        // Permanently purge confirmed inanimate false positives from the face index
+                        // (without touching original photos) so they never clutter people or "待归类".
+                        index.deleteFaceEntries(autoDeleted)
+                        autoDeletedSet.addAll(autoDeleted)
+                        tracked.removeAll { (it.uri to it.idx) in autoDeletedSet }
+                        val cleanedPhotos = HashMap<Int, List<String>>()
+                        val cleanedCovers = HashMap<Int, String>()
+                        for ((pid, uris) in personPhotos) {
+                            if (pid in dropPersonIds) continue
+                            if (pid in visiblePersonIds) {
+                                cleanedPhotos[pid] = uris
+                                personCovers[pid]?.let { cleanedCovers[pid] = it }
+                            } else {
+                                val remainingMembers = personMembers[pid].orEmpty().filterNot { it in autoDeletedSet }
+                                if (remainingMembers.isNotEmpty()) {
+                                    cleanedPhotos[pid] = remainingMembers.map { it.first }
+                                    personCovers[pid]?.let { cleanedCovers[pid] = it }
+                                }
+                            }
+                        }
+                        finalPersonSections = personSections(
+                            cleanedPhotos,
+                            cleanedCovers,
+                            personNames.filterKeys { it !in dropPersonIds },
+                            showUnclustered = true,
+                        )
+                    }
+                }
                 if (persistClusters && fullAccess) {
-                    if (updates.isNotEmpty()) index.updatePersonAssignments(updates)
+                    val keptUpdates = if (autoDeletedSet.isEmpty()) updates else updates.filterNot { (it.first to it.second) in autoDeletedSet }
+                    if (keptUpdates.isNotEmpty()) index.updatePersonAssignments(keptUpdates)
                     // Only a final publish pins covers; interim ones during a scan just display them.
-                    val toPin = coverChoices.values.flatMap { it?.pin.orEmpty() }
+                    val toPin = coverChoices.values.flatMap { it?.pin.orEmpty() }.filterNot { it in autoDeletedSet }
                     val toUnpin = coverChoices.values.flatMap { it?.unpin.orEmpty() }
                     if (toPin.isNotEmpty() || toUnpin.isNotEmpty()) {
                         index.updateCoverPins(toPin, toUnpin)
@@ -245,12 +408,13 @@ internal class PhotoSearchViewModel @Inject constructor(
                     }
                 }
                 _state.value = _state.value.copy(
-                    sections = personSections(personPhotos, personCovers, minPhotos = 2, showUnclustered = true) +
+                    sections = finalPersonSections +
                         tagSections(tags.mapValues { it.value.toList() }) +
                         locationSections(places.mapValues { it.value.toList() }),
                     sectionProgress = !finished,
                     faceScanned = scanned,
                     faceScanFailures = failures,
+                    hiddenFaceCount = ignored.size,
                 )
                 filter(query, albumId)
             }
@@ -280,7 +444,10 @@ internal class PhotoSearchViewModel @Inject constructor(
                 }
             }
             val hasBackgroundWork = pending.isNotEmpty() || geoRetry.isNotEmpty() || tagReview.isNotEmpty()
-            buildAndPublish(finished = !hasBackgroundWork, persistClusters = true)
+            // Stored assignments are reusable only when nothing needs vision work and every face
+            // already carries a person id; otherwise this pass is about to change them.
+            val storedReusable = !forceRecluster && !hasBackgroundWork && tracked.all { it.person >= 0 }
+            buildAndPublish(finished = !hasBackgroundWork, persistClusters = true, reuseStored = storedReusable)
             if (!hasBackgroundWork) return@launch
 
             fun publishContent(finished: Boolean) {
@@ -338,64 +505,119 @@ internal class PhotoSearchViewModel @Inject constructor(
                 }
             }
 
-            for ((attempt, photo) in pending.withIndex()) {
-                ensureActive()
-                val uri = Uri.parse(photo.path)
-                val saved = stored[photo.path]
-                val ruleTag = classifyPhoto(photo.name, photo.bucket)
-                val analysis = try {
-                    withTimeoutOrNull(25_000) { tagger.analyze(uri, photo.name, ruleTag) }
-                        ?: error("Photo analysis timed out")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    failures++
-                    // Leave this row pending for explicit retry or the next refresh.
-                    if (failures <= 3) Log.w("YinsuSearch", "Photo analysis failed: ${e.javaClass.simpleName}")
-                    _state.value = _state.value.copy(faceScanFailures = failures)
-                    continue
-                }
-                val city = saved?.city
-                val lat = analysis.gps?.first ?: saved?.lat
-                val lon = analysis.gps?.second ?: saved?.lon
-                index.saveScan(photo.path, city, analysis.tags.joinToString(",") { it.name }, lat, lon, analysis.faces)
-                if (city == null && (saved?.geoFails ?: 0) < GEO_FAIL_LIMIT) {
-                    if (lat != null && lon != null) {
-                        freshlyReadGps[photo.path] = lat to lon
-                        geoRetry += photo
-                    } else {
-                        index.markNoGeo(photo.path, GEO_FAIL_LIMIT)
-                    }
-                }
-                saved?.tag?.split(',')?.forEach { name ->
-                    PhotoTag.entries.firstOrNull { it.name == name.trim() }?.let { tag ->
-                        tags[tag]?.let { paths -> if (paths.remove(photo.path) && paths.isEmpty()) tags.remove(tag) }
-                    }
-                }
-                apply(photo.path, city, analysis.tags)
-
-                analysis.faces.forEachIndexed { idx, face ->
-                    tracked.add(
-                        MutableFace(
-                            uri = photo.path,
-                            idx = idx,
-                            embedding = face.embedding,
-                            crop = face.crop,
-                            area = face.area,
-                            quality = face.quality,
-                            isCore = face.isCore,
-                            clothing = face.clothing,
-                            timeSec = photo.modTime,
-                            lat = lat,
-                            lon = lon,
-                            person = -1,
-                        ),
-                    )
-                }
-                scanned++
-                val attempted = attempt + 1
-                if (attempted == 8 || attempted % 32 == 0) publishContent(finished = false)
+            // Scan results are committed in batches. One transaction per photo spends the whole scan
+            // on journal syncs; a cancelled scan simply leaves the tail pending for the next refresh.
+            val batch = mutableListOf<ScanWrite>()
+            suspend fun flushBatch() {
+                if (batch.isEmpty()) return
+                val started = System.nanoTime()
+                index.saveScans(batch.toList())
+                ScanTiming.record(ScanTiming.INDEX_WRITE, (System.nanoTime() - started) / 1_000_000L)
+                batch.clear()
             }
+            ScanTiming.reset()
+
+            // JPEG decoding dominates a photo and is independent per file, so several photos are
+            // decoded and labeled ahead while the shared YuNet/SFace pass stays serialized behind its
+            // own lock (one model instance, no extra native memory). All bookkeeping — the tracked
+            // face list, the tag sets, the write batch — stays on this coroutine, and the results are
+            // order-independent, so out-of-order arrival changes nothing but the progress cadence.
+            coroutineScope {
+                val analyses = Channel<Pair<MediaItem, Result<PhotoAnalysis>>>(capacity = PREFETCH)
+                val nextWork = AtomicInteger(0)
+                val workers = List(PREFETCH) {
+                    launch(Dispatchers.Default) {
+                        while (true) {
+                            val slot = nextWork.getAndIncrement()
+                            if (slot >= pending.size) break
+                            ensureActive()
+                            val photo = pending[slot]
+                            val outcome = runCatching {
+                                withTimeoutOrNull(ANALYSIS_TIMEOUT_MS) {
+                                    tagger.analyze(
+                                        Uri.parse(photo.path),
+                                        photo.name,
+                                        classifyPhoto(photo.name, photo.bucket),
+                                    )
+                                } ?: error("Photo analysis timed out")
+                            }
+                            analyses.send(photo to outcome)
+                        }
+                    }
+                }
+                launch {
+                    workers.joinAll()
+                    analyses.close()
+                }
+
+                for ((photo, outcome) in analyses) {
+                    ensureActive()
+                    val analysis = outcome.exceptionOrNull()?.let { failure ->
+                        failures++
+                        // Leave this row pending for explicit retry or the next refresh.
+                        if (failures <= 3) {
+                            Log.w("YinsuSearch", "Photo analysis failed: ${failure.javaClass.simpleName}")
+                        }
+                        _state.value = _state.value.copy(faceScanFailures = failures)
+                        null
+                    } ?: outcome.getOrThrow()
+
+                    val saved = stored[photo.path]
+                    val city = saved?.city
+                    val lat = analysis.gps?.first ?: saved?.lat
+                    val lon = analysis.gps?.second ?: saved?.lon
+                    batch += ScanWrite(
+                        photo.path, city, analysis.tags.joinToString(",") { it.name }, lat, lon, analysis.faces,
+                    )
+                    if (batch.size >= SCAN_WRITE_BATCH) flushBatch()
+                    if (city == null && (saved?.geoFails ?: 0) < GEO_FAIL_LIMIT) {
+                        if (lat != null && lon != null) {
+                            freshlyReadGps[photo.path] = lat to lon
+                            geoRetry += photo
+                        } else {
+                            index.markNoGeo(photo.path, GEO_FAIL_LIMIT)
+                        }
+                    }
+                    saved?.tag?.split(',')?.forEach { name ->
+                        PhotoTag.entries.firstOrNull { it.name == name.trim() }?.let { tag ->
+                            tags[tag]?.let { paths -> if (paths.remove(photo.path) && paths.isEmpty()) tags.remove(tag) }
+                        }
+                    }
+                    apply(photo.path, city, analysis.tags)
+
+                    analysis.faces.forEachIndexed { idx, face ->
+                        tracked.add(
+                            MutableFace(
+                                uri = photo.path,
+                                idx = idx,
+                                embedding = face.embedding,
+                                crop = face.crop,
+                                area = face.area,
+                                quality = face.quality,
+                                isCore = face.isCore,
+                                clothing = face.clothing,
+                                timeSec = photo.modTime,
+                                lat = lat,
+                                lon = lon,
+                                city = city,
+                                person = -1,
+                            ),
+                        )
+                    }
+                    scanned++
+                    if (BuildConfig.DEBUG) ScanTiming.photoFinished()?.let { Log.i("YinsuScan", it) }
+                    val attempted = scanned
+                    // Incrementally refresh people during a long scan so main clusters appear within
+                    // seconds instead of keeping the section blank until 100%.
+                    if (attempted == 32 || attempted == 96 || (attempted > 96 && attempted % 128 == 0)) {
+                        buildAndPublish(finished = false, persistClusters = false)
+                    } else if (attempted == 8 || attempted % 32 == 0) {
+                        publishContent(finished = false)
+                    }
+                }
+            }
+            // The final clustering persists person assignments, so every face row must be committed.
+            flushBatch()
             if (pending.isNotEmpty()) {
                 buildAndPublish(finished = geoRetry.isEmpty() && tagReview.isEmpty(), persistClusters = true)
             }
@@ -429,11 +651,21 @@ internal class PhotoSearchViewModel @Inject constructor(
         val timeSec: Long?,
         val lat: Double?,
         val lon: Double?,
+        val city: String?,
         var person: Int,
     )
 
     private companion object {
         const val GEO_FAIL_LIMIT = 3
+
+        /** Photos per index transaction. A cancelled scan loses at most this much of the tail. */
+        const val SCAN_WRITE_BATCH = 16
+
+        /** Photos decoded/labeled ahead of the serialized face pass. Each holds one decoded bitmap. */
+        const val PREFETCH = 3
+
+        /** Wall-clock limit for one photo. A stuck decode costs this once, not the whole scan. */
+        const val ANALYSIS_TIMEOUT_MS = 25_000L
         val REVIEWED_TAGS = setOf(PhotoTag.Plant, PhotoTag.Food, PhotoTag.Transport, PhotoTag.Animal)
     }
 

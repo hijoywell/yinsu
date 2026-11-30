@@ -44,25 +44,48 @@ internal class FaceIndexer @Inject constructor(
         val faces = engine.analyze(uprightBitmap, checkActive = { ensureActive() }) { face ->
             indexFaces && min(face.box.width(), face.box.height()) >= MIN_FACE_PX
         }
-        val summaries = faces.map { (face) ->
-            DetectedFaceSummary(
-                width = face.box.width(),
-                height = face.box.height(),
-                yawDeg = face.yawDeg,
-                pitchDeg = face.pitchDeg,
-            )
-        }
-        if (faces.none { it.encoding != null }) return@withContext FaceDetectionOutput(summaries, emptyList())
+        val detections = faces.map { it.detection }
+        FaceDetectionOutput(summaries(detections), saveFaces(uri, uprightBitmap, detections, faces, "") { ensureActive() })
+    }
 
+    suspend fun detectUpright(uprightBitmap: Bitmap): List<OpenCvFaceEngine.Detection> = withContext(Dispatchers.Default) {
+        engine.analyze(uprightBitmap, checkActive = { ensureActive() }).map { it.detection }
+    }
+
+    fun summaries(detections: List<OpenCvFaceEngine.Detection>): List<DetectedFaceSummary> = detections.map { face ->
+        DetectedFaceSummary(face.box.width(), face.box.height(), face.yawDeg, face.pitchDeg)
+    }
+
+    suspend fun indexSubjects(
+        uri: Uri,
+        uprightBitmap: Bitmap,
+        detections: List<OpenCvFaceEngine.Detection>,
+        admitted: Set<Int>,
+    ): List<IndexedFace> = withContext(Dispatchers.Default) {
+        val selected = detections.filterIndexed { index, _ -> index in admitted }
+        val encoded = engine.encodeDetections(uprightBitmap, selected) { ensureActive() }
+        // Do not overwrite files referenced by the legacy index while the new policy rescans.
+        saveFaces(uri, uprightBitmap, detections, encoded, "_subject") { ensureActive() }
+    }
+
+    private fun saveFaces(
+        uri: Uri,
+        uprightBitmap: Bitmap,
+        detections: List<OpenCvFaceEngine.Detection>,
+        faces: List<OpenCvFaceEngine.Face>,
+        cropSuffix: String,
+        checkActive: () -> Unit,
+    ): List<IndexedFace> {
+        if (faces.none { it.encoding != null }) return emptyList()
         val cropDir = File(context.filesDir, "face_crops")
         check(cropDir.isDirectory || cropDir.mkdirs()) { "Cannot create face crop directory" }
-        val uriKey = sha256Prefix(uri.toString())
-        val allFaceRects = faces.map { (face) ->
+        val uriKey = sha256Prefix(uri.toString()) + cropSuffix
+        val allFaceRects = detections.map { face ->
             IntRect(face.box.left, face.box.top, face.box.right, face.box.bottom)
         }
         val indexed = mutableListOf<IndexedFace>()
         for ((face, encoding) in faces) {
-            ensureActive()
+            checkActive()
             if (encoding == null) continue
             val box = face.box
             val minSide = min(box.width(), box.height())
@@ -82,7 +105,7 @@ internal class FaceIndexer @Inject constructor(
             ScanTiming.measured(ScanTiming.CROP_IO) { saveSquareAvatar(uprightBitmap, box, cropFile) }
             indexed += IndexedFace(encoding.embedding, cropFile.absolutePath, box.width() * box.height(), quality, isCore, clothing)
         }
-        FaceDetectionOutput(summaries, indexed)
+        return indexed
     }
 
     private fun extractClothing(bitmap: Bitmap, box: Rect, allFaces: List<IntRect>): FloatArray? {

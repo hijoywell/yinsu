@@ -25,6 +25,8 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            // Run fixture-only device tests alongside an existing install without touching its gallery index.
+            if (providers.gradleProperty("yinsuIsolatedDebug").orNull == "true") applicationIdSuffix = ".audit"
         }
         release {
             isMinifyEnabled = true

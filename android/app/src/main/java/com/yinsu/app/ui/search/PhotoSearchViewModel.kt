@@ -52,7 +52,24 @@ private data class ClusterResult(
     val coverChoices: Map<Int, CoverChoice?>,
     val personSections: List<PhotoAlbumSection>,
     val topCrops: Map<Int, List<String>>,
+    val members: Map<Int, List<Pair<String, Int>>>,
+    val anchors: Map<Int, Pair<String, Int>>,
 )
+
+/** Only a completed, unmodified full-library pass can be reused; content reviews are independent. */
+internal fun canReusePersonPass(
+    fullAccess: Boolean,
+    hasPendingFaceScans: Boolean,
+    forceRecluster: Boolean,
+    cacheValid: Boolean,
+    allAssigned: Boolean,
+): Boolean = fullAccess && !hasPendingFaceScans && !forceRecluster && cacheValid && allAssigned
+
+internal fun <T : Any> Result<T>.completedPhotoScan(onFailure: (Throwable) -> Unit): T? = getOrElse { failure ->
+    if (failure is CancellationException) throw failure
+    onFailure(failure)
+    null
+}
 
 /** [prior] is the size of the face's previous group: it decides whose cover survives a merge. */
 internal data class CoverCandidate(val uri: String, val idx: Int, val crop: String?, val score: Float, val prior: Int = 0)
@@ -98,8 +115,6 @@ internal class PhotoSearchViewModel @Inject constructor(
     private var lastFullAccess: Boolean? = null
     private var query = ""
     private var albumId: String? = null
-    /** (uri, idx) of the face pinned as each person's cover; see [resolveCovers]. */
-    private var pinned: MutableSet<Pair<String, Int>> = mutableSetOf()
     /** Latest personId -> member face keys, used by rename / merge / hide actions. */
     private var personMembers: Map<Int, List<Pair<String, Int>>> = emptyMap()
     private var personAnchors: Map<Int, Pair<String, Int>> = emptyMap()
@@ -112,13 +127,13 @@ internal class PhotoSearchViewModel @Inject constructor(
         forceRecluster: Boolean = false,
     ) {
         refreshJob?.cancel()
-        if (!granted) {
+        if (!granted || (!fullAccess && lastFullAccess != false)) {
             searchJob?.cancel()
             classifyJob?.cancel()
             lastFullAccess = null
-            _state.value = PhotoSearchState(loading = false)
+            clearScopeState()
+            _state.value = PhotoSearchState(loading = granted)
         }
-        if (granted && !fullAccess && lastFullAccess != false) _state.value = PhotoSearchState()
         refreshJob = viewModelScope.launch {
             if (debounce) delay(250)
             if (!granted) return@launch
@@ -130,6 +145,11 @@ internal class PhotoSearchViewModel @Inject constructor(
                 if (!retryScan && !forceRecluster && !current.loading && !current.error && sameScope &&
                     (classifyJob?.isActive == true || (!current.sectionProgress && current.faceScanFailures == 0))
                 ) return@launch
+                if (!sameScope) {
+                    searchJob?.cancel()
+                    clearScopeState()
+                    _state.value = PhotoSearchState()
+                }
                 classifyJob?.cancelAndJoin()
                 index.reconcile(list, pruneMissing = fullAccess)
                 lastFullAccess = fullAccess
@@ -201,18 +221,32 @@ internal class PhotoSearchViewModel @Inject constructor(
         }
     }
 
+    private fun clearScopeState() {
+        personMembers = emptyMap()
+        personAnchors = emptyMap()
+        if (albumId?.startsWith("person_") == true) albumId = null
+    }
+
     private fun parsePersonId(id: String): Int? =
         if (id.startsWith("person_")) id.removePrefix("person_").toIntOrNull() else null
 
     private fun startClassification(list: List<MediaItem>, fullAccess: Boolean, forceRecluster: Boolean = false) {
         if (classifyJob?.isActive == true) return
         classifyJob = viewModelScope.launch {
+            try {
+                classify(list, fullAccess, forceRecluster)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("YinsuSearch", "classification failed", e)
+                _state.value = _state.value.copy(sectionProgress = false, error = true)
+            }
+        }
+    }
+
+    private suspend fun classify(list: List<MediaItem>, fullAccess: Boolean, forceRecluster: Boolean) {
+        coroutineScope {
             val stored = index.scanState()
-            pinned = index.pinnedCovers().toMutableSet()
-            val ignored = index.ignoredFaces()
-            val mustLinks = index.mustLinks()
-            val cannotLinks = index.cannotLinks()
-            val customNames = index.personNames()
             val tags = HashMap<PhotoTag, MutableSet<String>>()
             val places = HashMap<String, MutableSet<String>>()
             fun apply(path: String, city: String?, found: Set<PhotoTag>) {
@@ -223,8 +257,9 @@ internal class PhotoSearchViewModel @Inject constructor(
             var failures = 0
 
             val authorizedPaths = list.mapTo(HashSet()) { it.path }
-            val tracked = index.allFaces().asSequence()
-                .filter { it.uri in authorizedPaths && (it.uri to it.idx) !in ignored }
+            val initialCache = index.personCache()
+            suspend fun loadFaces() = index.allFaces().asSequence()
+                .filter { it.uri in authorizedPaths }
                 .mapTo(mutableListOf()) { face ->
                     MutableFace(
                         uri = face.uri,
@@ -243,10 +278,23 @@ internal class PhotoSearchViewModel @Inject constructor(
                     )
                 }
 
-            suspend fun buildAndPublish(finished: Boolean, persistClusters: Boolean, reuseStored: Boolean = false) {
-                val pins = pinned.toSet()
+            val tracked = loadFaces()
+
+            suspend fun buildAndPublish(contentFinished: Boolean, finalFacePass: Boolean, hadPendingScans: Boolean) {
+                // A final pass uses a fresh snapshot after writes, including any newly verified overrides.
+                val cache = if (finalFacePass && hadPendingScans) index.personCache() else initialCache
+                val candidates = if (finalFacePass && hadPendingScans) loadFaces() else tracked
+                val pins = index.pinnedCovers()
+                val ignored = index.ignoredFaces().filterTo(HashSet()) { it.first in authorizedPaths }
+                val mustLinks = index.mustLinks()
+                val cannotLinks = index.cannotLinks()
+                val customNames = index.personNames()
+                val included = candidates.filterNot { (it.uri to it.idx) in ignored }
+                val reuseStored = finalFacePass && canReusePersonPass(
+                    fullAccess, hadPendingScans, forceRecluster, cache.valid, included.all { it.person >= 0 },
+                )
                 val result = withContext(Dispatchers.Default) {
-                    val clusterInput = tracked.map {
+                    val clusterInput = included.map {
                         ClusterFace(
                             uri = it.uri,
                             idx = it.idx,
@@ -263,28 +311,26 @@ internal class PhotoSearchViewModel @Inject constructor(
                     // Re-entering the page with a finished index already has every face assigned, so
                     // re-running the quadratic person pass would only reproduce the stored answer.
                     val assignments = if (reuseStored) {
-                        if (BuildConfig.DEBUG) Log.i("YinsuSearch", "person pass: reused ${tracked.size} stored assignments")
-                        IntArray(tracked.size) { tracked[it].person }
+                        if (BuildConfig.DEBUG) Log.i("YinsuSearch", "person pass: reused ${included.size} stored assignments")
+                        IntArray(included.size) { included[it].person }
                     } else {
                         val started = System.nanoTime()
                         val clustered = FaceClusters.clusterSFace(clusterInput, mustLinks, cannotLinks).assignments
                         if (BuildConfig.DEBUG) Log.i("YinsuSearch",
-                            "person pass: clustered ${tracked.size} faces into " +
+                            "person pass: clustered ${included.size} faces into " +
                                 "${clustered.toSet().size} people in " +
                                 "${(System.nanoTime() - started) / 1_000_000L}ms")
                         clustered
                     }
-                    // Taken before the reassignment loop below overwrites face.person.
-                    val previousSize = tracked.groupingBy { it.person }.eachCount()
+                    val previousSize = if (fullAccess) included.groupingBy { it.person }.eachCount() else emptyMap()
                     val photosMap = HashMap<Int, MutableList<String>>()
                     val membersByPerson = HashMap<Int, MutableList<Pair<String, Int>>>()
                     val namesMap = HashMap<Int, String>()
                     val sums = HashMap<Int, FloatArray>()
                     val changed = mutableListOf<Triple<String, Int, Int>>()
-                    tracked.forEachIndexed { i, face ->
+                    included.forEachIndexed { i, face ->
                         val person = assignments[i]
-                        if (persistClusters && person != face.person) {
-                            face.person = person
+                        if (finalFacePass && fullAccess && person != face.person) {
                             changed.add(Triple(face.uri, face.idx, person))
                         }
                         photosMap.getOrPut(person) { mutableListOf() }.add(face.uri)
@@ -303,7 +349,7 @@ internal class PhotoSearchViewModel @Inject constructor(
                         if (n > 0f) FloatArray(s.size) { s[it] / n } else s
                     }
                     val members = HashMap<Int, MutableList<CoverCandidate>>()
-                    tracked.forEachIndexed { i, face ->
+                    included.forEachIndexed { i, face ->
                         val person = assignments[i]
                         val centSim = centroids[person]?.let { FaceClusters.cosine(face.embedding, it) } ?: 0f
                         val coreBonus = if (face.isCore) 0.15f else 0f
@@ -316,9 +362,9 @@ internal class PhotoSearchViewModel @Inject constructor(
                         )
                     }
                     val choices = members.mapValues { (_, faces) -> resolveCovers(faces, pins) }
-                    personMembers = membersByPerson.mapValues { it.value.toList() }
-                    personAnchors = members.mapNotNull { (pid, cands) ->
-                        val chosen = choices[pid]?.pin?.firstOrNull()
+                    val anchors = members.mapNotNull { (pid, cands) ->
+                        val chosen = cands.firstOrNull { it.crop == choices[pid]?.crop && it.crop != null }
+                            ?.let { it.uri to it.idx }
                             ?: cands.maxByOrNull { it.score }?.let { it.uri to it.idx }
                         chosen?.let { pid to it }
                     }.toMap()
@@ -327,7 +373,9 @@ internal class PhotoSearchViewModel @Inject constructor(
                     val topCrops = members.mapValues { (_, cands) ->
                         cands.sortedByDescending { it.score }.mapNotNull { it.crop }.take(3)
                     }
-                    val builtPersonSections = personSections(personPhotos, personCovers, namesMap, showUnclustered = true)
+                    val builtPersonSections = personSections(
+                        personPhotos, personCovers, namesMap, minPhotos = 2, showUnclustered = false, requireRecurring = true,
+                    )
                     ClusterResult(
                         personPhotos,
                         personCovers,
@@ -336,82 +384,61 @@ internal class PhotoSearchViewModel @Inject constructor(
                         choices,
                         builtPersonSections,
                         topCrops,
+                        membersByPerson,
+                        anchors,
                     )
                 }
-                val (personPhotos, personCovers, personNames, updates, coverChoices, builtPersonSections, topCrops) = result
-                var finalPersonSections = builtPersonSections
-                val autoDeletedSet = HashSet<Pair<String, Int>>()
-                if (finished && persistClusters && !reuseStored && fullAccess) {
-                    val autoDeleted = mutableListOf<Pair<String, Int>>()
-                    val dropPersonIds = HashSet<Int>()
-                    val visiblePersonIds = HashSet<Int>()
-                    for (entry in builtPersonSections.firstOrNull()?.entries.orEmpty()) {
+                val rejected = HashSet<Pair<String, Int>>()
+                val dropPersonIds = HashSet<Int>()
+                if (finalFacePass && fullAccess && !reuseStored) {
+                    // Review the full-scope result before marking it reusable, regardless of pending
+                    // reverse-geocoding or tag work. Explicitly curated people are not auto-deleted.
+                    val curated = (mustLinks + cannotLinks).flatMapTo(HashSet()) { listOf(it.first, it.second) }
+                    curated.addAll(customNames.keys)
+                    val visibleFaces = HashSet<Pair<String, Int>>()
+                    for (entry in result.personSections.firstOrNull()?.entries.orEmpty()) {
                         val pid = parsePersonId(entry.id) ?: continue
-                        visiblePersonIds.add(pid)
-                        if (pid in personNames || entry.paths.size > 15) continue
-                        val crops = topCrops[pid].orEmpty()
-                        if (tagger.isNonHumanCropCluster(crops)) {
+                        val members = result.members[pid].orEmpty()
+                        visibleFaces.addAll(members)
+                        if (entry.paths.size > 15 || members.any { it in curated }) continue
+                        if (tagger.isNonHumanCropCluster(result.topCrops[pid].orEmpty())) {
                             dropPersonIds.add(pid)
-                            autoDeleted.addAll(personMembers[pid].orEmpty())
+                            rejected.addAll(members)
                         }
                     }
-                    // Also audit unclustered faces (e.g. museum statues, paintings, pottery, busts)
-                    // once after a clustering pass without touching any established person cluster.
-                    val unclusteredToAudit = tracked.filter { face ->
-                        face.person !in visiblePersonIds && !face.crop.isNullOrEmpty()
+                    // Singleton clusters are not published but are still eligible for auditing.
+                    for (face in included) {
+                        val key = face.uri to face.idx
+                        if (key in visibleFaces || key in curated) continue
+                        val crop = face.crop ?: continue
+                        if (tagger.isNonHumanCrop(crop)) rejected.add(key)
                     }
-                    for (face in unclusteredToAudit) {
-                        val cropPath = face.crop ?: continue
-                        if (tagger.isNonHumanCrop(cropPath)) {
-                            autoDeleted.add(face.uri to face.idx)
-                        }
-                    }
-                    if (autoDeleted.isNotEmpty()) {
-                        // Permanently purge confirmed inanimate false positives from the face index
-                        // (without touching original photos) so they never clutter people or "待归类".
-                        index.deleteFaceEntries(autoDeleted)
-                        autoDeletedSet.addAll(autoDeleted)
-                        tracked.removeAll { (it.uri to it.idx) in autoDeletedSet }
-                        val cleanedPhotos = HashMap<Int, List<String>>()
-                        val cleanedCovers = HashMap<Int, String>()
-                        for ((pid, uris) in personPhotos) {
-                            if (pid in dropPersonIds) continue
-                            if (pid in visiblePersonIds) {
-                                cleanedPhotos[pid] = uris
-                                personCovers[pid]?.let { cleanedCovers[pid] = it }
-                            } else {
-                                val remainingMembers = personMembers[pid].orEmpty().filterNot { it in autoDeletedSet }
-                                if (remainingMembers.isNotEmpty()) {
-                                    cleanedPhotos[pid] = remainingMembers.map { it.first }
-                                    personCovers[pid]?.let { cleanedCovers[pid] = it }
-                                }
-                            }
-                        }
-                        finalPersonSections = personSections(
-                            cleanedPhotos,
-                            cleanedCovers,
-                            personNames.filterKeys { it !in dropPersonIds },
-                            showUnclustered = true,
-                        )
-                    }
+                    val keptChoices = result.coverChoices.filterKeys { it !in dropPersonIds }.values
+                    val accepted = index.savePersonPass(
+                        cache.revision,
+                        result.reassignments,
+                        rejected,
+                        keptChoices.flatMap { it?.pin.orEmpty() },
+                        keptChoices.flatMap { it?.unpin.orEmpty() },
+                    )
+                    if (!accepted) return // Its source index or user overrides changed while clustering.
                 }
-                if (persistClusters && fullAccess) {
-                    val keptUpdates = if (autoDeletedSet.isEmpty()) updates else updates.filterNot { (it.first to it.second) in autoDeletedSet }
-                    if (keptUpdates.isNotEmpty()) index.updatePersonAssignments(keptUpdates)
-                    // Only a final publish pins covers; interim ones during a scan just display them.
-                    val toPin = coverChoices.values.flatMap { it?.pin.orEmpty() }.filterNot { it in autoDeletedSet }
-                    val toUnpin = coverChoices.values.flatMap { it?.unpin.orEmpty() }
-                    if (toPin.isNotEmpty() || toUnpin.isNotEmpty()) {
-                        index.updateCoverPins(toPin, toUnpin)
-                        pinned.addAll(toPin)
-                        pinned.removeAll(toUnpin.toSet())
-                    }
-                }
+                val finalPersonSections = if (dropPersonIds.isEmpty()) result.personSections else personSections(
+                    result.photos.filterKeys { it !in dropPersonIds },
+                    result.covers,
+                    result.names,
+                    minPhotos = 2,
+                    showUnclustered = false,
+                    requireRecurring = true,
+                )
+                val visibleIds = finalPersonSections.firstOrNull()?.entries.orEmpty().mapNotNull { parsePersonId(it.id) }.toSet()
+                personMembers = result.members.filterKeys { it in visibleIds }
+                personAnchors = result.anchors.filterKeys { it in visibleIds }
                 _state.value = _state.value.copy(
                     sections = finalPersonSections +
                         tagSections(tags.mapValues { it.value.toList() }) +
                         locationSections(places.mapValues { it.value.toList() }),
-                    sectionProgress = !finished,
+                    sectionProgress = !contentFinished,
                     faceScanned = scanned,
                     faceScanFailures = failures,
                     hiddenFaceCount = ignored.size,
@@ -444,11 +471,12 @@ internal class PhotoSearchViewModel @Inject constructor(
                 }
             }
             val hasBackgroundWork = pending.isNotEmpty() || geoRetry.isNotEmpty() || tagReview.isNotEmpty()
-            // Stored assignments are reusable only when nothing needs vision work and every face
-            // already carries a person id; otherwise this pass is about to change them.
-            val storedReusable = !forceRecluster && !hasBackgroundWork && tracked.all { it.person >= 0 }
-            buildAndPublish(finished = !hasBackgroundWork, persistClusters = true, reuseStored = storedReusable)
-            if (!hasBackgroundWork) return@launch
+            buildAndPublish(
+                contentFinished = !hasBackgroundWork,
+                finalFacePass = pending.isEmpty(),
+                hadPendingScans = pending.isNotEmpty(),
+            )
+            if (!hasBackgroundWork) return@coroutineScope
 
             fun publishContent(finished: Boolean) {
                 _state.value = _state.value.copy(
@@ -552,15 +580,14 @@ internal class PhotoSearchViewModel @Inject constructor(
 
                 for ((photo, outcome) in analyses) {
                     ensureActive()
-                    val analysis = outcome.exceptionOrNull()?.let { failure ->
+                    val analysis = outcome.completedPhotoScan { failure ->
                         failures++
                         // Leave this row pending for explicit retry or the next refresh.
                         if (failures <= 3) {
                             Log.w("YinsuSearch", "Photo analysis failed: ${failure.javaClass.simpleName}")
                         }
                         _state.value = _state.value.copy(faceScanFailures = failures)
-                        null
-                    } ?: outcome.getOrThrow()
+                    } ?: continue
 
                     val saved = stored[photo.path]
                     val city = saved?.city
@@ -610,7 +637,8 @@ internal class PhotoSearchViewModel @Inject constructor(
                     // Incrementally refresh people during a long scan so main clusters appear within
                     // seconds instead of keeping the section blank until 100%.
                     if (attempted == 32 || attempted == 96 || (attempted > 96 && attempted % 128 == 0)) {
-                        buildAndPublish(finished = false, persistClusters = false)
+                        flushBatch() // a migrated ignore/name/cover must be visible with its new face
+                        buildAndPublish(contentFinished = false, finalFacePass = false, hadPendingScans = true)
                     } else if (attempted == 8 || attempted % 32 == 0) {
                         publishContent(finished = false)
                     }
@@ -619,7 +647,11 @@ internal class PhotoSearchViewModel @Inject constructor(
             // The final clustering persists person assignments, so every face row must be committed.
             flushBatch()
             if (pending.isNotEmpty()) {
-                buildAndPublish(finished = geoRetry.isEmpty() && tagReview.isEmpty(), persistClusters = true)
+                buildAndPublish(
+                    contentFinished = geoRetry.isEmpty() && tagReview.isEmpty(),
+                    finalFacePass = true,
+                    hadPendingScans = true,
+                )
             }
             Log.i("YinsuSearch", "Face scan: authorized=${list.size} scanned=$scanned pending=$failures " +
                 "facePhotos=${tracked.map { it.uri }.toSet().size} faces=${tracked.size} fullAccess=$fullAccess")

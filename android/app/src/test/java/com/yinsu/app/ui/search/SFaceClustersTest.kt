@@ -94,6 +94,19 @@ class SFaceClustersTest {
         assertEquals(3, result.personCount)
     }
 
+    @Test fun cannotLinkedWeakFacesFromDifferentPhotosCannotBothAttach() {
+        val faces = listOf(core("anchor", front), loose("weak-a", front), loose("weak-b", front))
+        assertEquals(1, FaceClusters.clusterSFace(faces).personCount)
+
+        val result = FaceClusters.clusterSFace(
+            faces,
+            cannotLinks = listOf(("weak-a" to 0) to ("weak-b" to 0)),
+        )
+        assertEquals(2, result.personCount)
+        assertEquals(result.assignments[0], result.assignments[1])
+        assertNotEquals(result.assignments[1], result.assignments[2])
+    }
+
     @Test fun weakAttachmentsDoNotMoveTheIdentityOrBridgeToAnotherWeakFace() {
         val result = cluster(
             core("a", front), loose("b", floatArrayOf(0.70f, 0.7141f, 0f)),
@@ -328,6 +341,41 @@ class SFaceClustersTest {
         assertEquals(2, cluster(*buildFaces("深圳市", 5L * 3600L).toTypedArray()).personCount)
         // Different day (> 16h) in same city -> stays 2!
         assertEquals(2, cluster(*buildFaces("酒泉市", 30L * 3600L).toTypedArray()).personCount)
+    }
+
+    @Test fun onlyEstablishedGroupCanAbsorbFragmentsAndRescueLooseFaces() {
+        // Use only loose faces so initial attachment has no core targets. At 0.63, the
+        // two-face fragment can be absorbed, but cannot pass the final prototype gate for a five-photo target.
+        val fragment = floatArrayOf(0.63f, 0.7766f, 0f)
+        val matureWithFragment = List(5) { loose("anchor-$it", front) } +
+            listOf(loose("fragment-a", fragment), loose("fragment-b", fragment))
+        assertEquals(1, cluster(*matureWithFragment.toTypedArray()).personCount)
+
+        val singleton = floatArrayOf(0.55f, 0f, 0.8352f)
+        val matureWithSingleton = List(15) { loose("anchor-$it", front) } + loose("singleton", singleton)
+        assertEquals(1, cluster(*matureWithSingleton.toTypedArray()).personCount)
+    }
+
+    @Test fun smallFragmentKeepsConflictingRunnerUpRegardlessOfCandidateOrder() {
+        // The available target scores 0.63, but the blocked identity scores 0.61. With five
+        // photos per target, the final prototype pass also cannot accept a 0.63 match.
+        val blockedVec = floatArrayOf(0.61f, 0.7924f, 0f)
+        val targetVec = floatArrayOf(0.63f, 0f, 0.7766f)
+        for (blockedSortsFirst in listOf(true, false)) {
+            val blockedPrefix = if (blockedSortsFirst) "a" else "b"
+            val targetPrefix = if (blockedSortsFirst) "b" else "a"
+            val faces = List(5) { core("$blockedPrefix-$it", blockedVec) } +
+                List(5) { core("$targetPrefix-$it", targetVec) } +
+                listOf(loose("fragment-a", front), loose("fragment-b", front))
+            val result = FaceClusters.clusterSFace(
+                faces,
+                cannotLinks = listOf(("$blockedPrefix-0" to 0) to ("fragment-a" to 0)),
+            )
+            assertEquals("blocked candidate sorts first: $blockedSortsFirst", 3, result.personCount)
+            assertEquals(result.assignments[10], result.assignments[11])
+            assertNotEquals(result.assignments[0], result.assignments[10])
+            assertNotEquals(result.assignments[5], result.assignments[10])
+        }
     }
 
     @Test fun postReconciliationMultiPrototypeRescuesLooseFacesRejectedDuringSplit() {

@@ -40,9 +40,8 @@ private data class DecodedPhoto(
 )
 
 /**
- * On-device photo analysis. ML Kit labels content and OpenCV detects faces on upright pixels.
- * Screenshot labels are independent of people indexing: a saved photo or video-call capture may
- * contain a usable face even though it should not be categorized as a selfie/group shot.
+ * On-device photo analysis. OpenCV detects faces on upright pixels while ML Kit labels the scene.
+ * Only admitted subjects are embedded or written to the People index; tags remain a separate output.
  */
 @Singleton
 internal class PhotoContentTagger @Inject constructor(
@@ -75,84 +74,44 @@ internal class PhotoContentTagger @Inject constructor(
                 screenH = screenDims.second,
             )
             val knownScreenshot = ruleTag == PhotoTag.Screenshot || screenCaptureHint
-            // coroutineScope keeps the face pass inside the lifetime of `upright`: the bitmap is
-            // only recycled once the child is finished or cancelled, never while it is in use.
-            val analysis = coroutineScope {
-                // YuNet/SFace is CPU work and the labeler blocks on its own task. Their results are
-                // independent, so running them together costs max() instead of the sum. The
-                // screenshot shortcut below is the tag-review path (indexFaces = false), which stays
-                // serial so a capture never pays for face work it discards.
-                // Skip face extraction entirely for known screenshots and non-camera artwork filenames.
-                val knownNonPhoto = knownScreenshot || isNonCameraArtwork(photoName, meta.hasCameraExif)
-                val faceTask = if (indexFaces && !knownNonPhoto) async(Dispatchers.Default) {
-                    faceIndexer.processUpright(uri, upright, indexFaces)
-                } else {
-                    null
-                }
-                val scoredLabels = if (knownScreenshot) emptyList() else withContext(Dispatchers.IO) {
-                    val image = InputImage.fromBitmap(upright, 0)
-                    val started = System.nanoTime()
-                    val rawLabels = try {
-                        Tasks.await(labeler.process(image))
-                    } catch (e: InterruptedException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!indexFaces) throw e
-                        emptyList() // Content labels are best-effort; they must not block face recognition.
-                    } finally {
-                        ScanTiming.record(ScanTiming.LABEL, (System.nanoTime() - started) / 1_000_000L)
-                    }
-                    rawLabels.map { ScoredLabel(it.text, it.confidence) }
-                }
-                val screenshot = knownScreenshot || (!meta.hasCameraExif && scoredLabels.any {
+            if (knownScreenshot) return@withContext PhotoAnalysis(setOf(PhotoTag.Screenshot), emptyList(), meta.gps)
+            // Keep the detector inside the lifetime of the upright bitmap. A labeling or detection
+            // failure is retryable: don't persist a best guess without running the subject gate.
+            coroutineScope {
+                val knownArtwork = isNonCameraArtwork(photoName, meta.hasCameraExif)
+                val faceTask = if (knownArtwork) null else async { faceIndexer.detectUpright(upright) }
+                val scoredLabels = imageLabels(upright)
+                val screenshot = !meta.hasCameraExif && scoredLabels.any {
                     it.confidence >= 0.72f && it.text.equals("Screenshot", ignoreCase = true)
-                })
-                val nonCameraArtwork = knownNonPhoto || isNonCameraArtwork(photoName, meta.hasCameraExif, scoredLabels)
-                if (screenshot) {
-                    faceTask?.await()?.indexed?.forEach { face ->
-                        if (face.crop.isNotEmpty()) runCatching { java.io.File(face.crop).delete() }
-                    }
-                    PhotoAnalysis(setOf(PhotoTag.Screenshot), emptyList(), meta.gps)
-                } else {
-                    // A failed decode/detection is different from a successful scan with no faces.
-                    val rawFaceOut = if (nonCameraArtwork) {
-                        faceTask?.await()?.indexed?.forEach { face ->
-                            if (face.crop.isNotEmpty()) runCatching { java.io.File(face.crop).delete() }
-                        }
-                        FaceDetectionOutput(emptyList(), emptyList())
-                    } else {
-                        faceTask?.await() ?: faceIndexer.processUpright(uri, upright, indexFaces)
-                    }
-                    val suppressFaces = nonCameraArtwork || isNonHumanSubject(scoredLabels)
-                    val faceOut = if (suppressFaces) {
-                        rawFaceOut.indexed.forEach { face ->
-                            if (face.crop.isNotEmpty()) runCatching { java.io.File(face.crop).delete() }
-                        }
-                        FaceDetectionOutput(emptyList(), emptyList())
-                    } else if (hasNonHumanHint(scoredLabels)) {
-                        // Mixed photo (real people + a statue/doll/cartoon): photo-level labels cannot
-                        // drop just the inanimate face, so inspect each large face crop individually.
-                        filterNonHumanFaces(rawFaceOut)
-                    } else {
-                        rawFaceOut
-                    }
-                    PhotoAnalysis(
-                        tags = classifyPhotoContent(
-                            labels = scoredLabels,
-                            faces = faceOut.summaries,
-                            imgWidth = upright.width,
-                            imgHeight = upright.height,
-                            isFrontCamera = meta.isFrontCamera,
-                            ruleTag = ruleTag,
-                            hasCameraExif = meta.hasCameraExif,
-                            screenCaptureHint = false,
-                        ),
-                        faces = faceOut.indexed,
-                        gps = meta.gps,
-                    )
                 }
+                if (screenshot) {
+                    faceTask?.cancel()
+                    return@coroutineScope PhotoAnalysis(setOf(PhotoTag.Screenshot), emptyList(), meta.gps)
+                }
+
+                // Semantic artwork labels apply to each candidate, not as a global veto for
+                // a real person standing next to a poster or painting in an EXIF-less photo.
+                val detections = faceTask?.await().orEmpty()
+                val subjects = if (indexFaces) selectSubjects(upright, detections, scoredLabels, meta.isFrontCamera) else emptySet()
+                val indexed = if (subjects.isEmpty()) emptyList() else faceIndexer.indexSubjects(uri, upright, detections, subjects)
+                // Keep the tag-only review independent of the admission policy.
+                val summaryDetections = if (isNonHumanSubject(scoredLabels)) {
+                    if (indexFaces) detections.filterIndexed { i, _ -> i in subjects } else emptyList()
+                } else detections
+                PhotoAnalysis(
+                    tags = classifyPhotoContent(
+                        labels = scoredLabels,
+                        faces = faceIndexer.summaries(summaryDetections),
+                        imgWidth = upright.width,
+                        imgHeight = upright.height,
+                        isFrontCamera = meta.isFrontCamera,
+                        ruleTag = ruleTag,
+                        hasCameraExif = meta.hasCameraExif,
+                    ),
+                    faces = indexed,
+                    gps = meta.gps,
+                )
             }
-            analysis
         } finally {
             upright.recycle()
         }
@@ -166,13 +125,15 @@ internal class PhotoContentTagger @Inject constructor(
         if (cropPath.isEmpty()) return@withContext false
         val crop = BitmapFactory.decodeFile(cropPath) ?: return@withContext false
         val labels = try {
-            runCatching {
-                Tasks.await(labeler.process(InputImage.fromBitmap(crop, 0)))
-            }.getOrNull()?.map { ScoredLabel(it.text, it.confidence) } ?: return@withContext false
+            imageLabels(crop)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext false
         } finally {
             crop.recycle()
         }
-        isNonHumanFaceCrop(labels)
+        !PersonSubjectPolicy.keepHuman(emptyList(), labels)
     }
 
     /**
@@ -195,31 +156,51 @@ internal class PhotoContentTagger @Inject constructor(
         nonHumanHits >= 2
     }
 
-    /**
-     * Drops individual inanimate faces (statue / doll / cartoon) from a mixed photo by labeling each
-     * large stored face crop. Only invoked when photo-level labels already hint at a non-human
-     * subject, so pure-portrait photos never pay for extra labeling. Best-effort: a labeling failure
-     * keeps the face rather than losing a real person.
-     */
-    private suspend fun filterNonHumanFaces(out: FaceDetectionOutput): FaceDetectionOutput {
-        if (out.indexed.isEmpty()) return out
-        val kept = withContext(Dispatchers.IO) {
-            out.indexed.filter { face ->
-                if (face.area < MIN_LABEL_FACE_AREA || face.crop.isEmpty()) return@filter true
-                val crop = BitmapFactory.decodeFile(face.crop) ?: return@filter true
-                try {
-                    val labels = runCatching {
-                        Tasks.await(labeler.process(InputImage.fromBitmap(crop, 0)))
-                    }.getOrNull() ?: return@filter true
-                    val nonHuman = isNonHumanFaceCrop(labels.map { ScoredLabel(it.text, it.confidence) })
-                    if (nonHuman) runCatching { java.io.File(face.crop).delete() }
-                    !nonHuman
-                } finally {
-                    crop.recycle()
-                }
+    private suspend fun selectSubjects(
+        image: Bitmap,
+        detections: List<OpenCvFaceEngine.Detection>,
+        labels: List<ScoredLabel>,
+        isFrontCamera: Boolean,
+    ): Set<Int> {
+        val faces = detections.map { face ->
+            val b = face.box
+            PersonSubjectPolicy.Face(IntRect(b.left, b.top, b.right, b.bottom), face.yawDeg, face.pitchDeg)
+        }
+        val selected = PersonSubjectPolicy.select(image.width, image.height, faces, labels, isFrontCamera)
+        return buildSet {
+            for (i in selected) {
+                val local = labelFaceRegion(image, faces[i].box, margin = 0.35f)
+                val tight = if (PersonSubjectPolicy.needsTighterCrop(labels, local)) {
+                    labelFaceRegion(image, faces[i].box, margin = 0f)
+                } else emptyList()
+                if (PersonSubjectPolicy.keepHuman(labels, local, tight)) add(i)
             }
         }
-        return if (kept.size == out.indexed.size) out else out.copy(indexed = kept)
+    }
+
+    private suspend fun labelFaceRegion(image: Bitmap, box: IntRect, margin: Float): List<ScoredLabel> {
+        // Clip in place instead of shifting a square inward, which can favor an adjacent face.
+        val dx = (box.width * margin).toInt()
+        val dy = (box.height * margin).toInt()
+        val left = (box.left - dx).coerceAtLeast(0)
+        val top = (box.top - dy).coerceAtLeast(0)
+        val right = (box.right + dx).coerceAtMost(image.width)
+        val bottom = (box.bottom + dy).coerceAtMost(image.height)
+        val crop = Bitmap.createBitmap(image, left, top, right - left, bottom - top)
+        try {
+            return imageLabels(crop)
+        } finally {
+            if (crop !== image) crop.recycle()
+        }
+    }
+
+    private suspend fun imageLabels(bitmap: Bitmap): List<ScoredLabel> = withContext(Dispatchers.IO) {
+        val started = System.nanoTime()
+        try {
+            Tasks.await(labeler.process(InputImage.fromBitmap(bitmap, 0))).map { ScoredLabel(it.text, it.confidence) }
+        } finally {
+            ScanTiming.record(ScanTiming.LABEL, (System.nanoTime() - started) / 1_000_000L)
+        }
     }
 
     private fun readExif(uri: Uri): ExifMetadata = runCatching {
@@ -316,7 +297,5 @@ internal class PhotoContentTagger @Inject constructor(
 
     private companion object {
         const val MAX_DECODE_SIDE = 1600
-        // Inspect medium and larger detected faces in photos that carry a museum/statue/artwork hint.
-        const val MIN_LABEL_FACE_AREA = 900
     }
 }

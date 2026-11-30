@@ -77,7 +77,32 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
         bitmap: Bitmap,
         checkActive: () -> Unit = {},
         shouldEncode: (Detection) -> Boolean = { false },
-    ): List<Face> {
+    ): List<Face> = withWorker(checkActive) { worker ->
+        withBgr(bitmap) { image ->
+            ScanTiming.measured(ScanTiming.DETECT) { detect(worker.detector, image, checkActive) }.map { face ->
+                checkActive()
+                Face(face, if (shouldEncode(face)) encodeMeasured(worker, image, face) else null)
+            }
+        }
+    }
+
+    /** Encode only admitted subjects, reusing the detector's landmarks without another detection. */
+    fun encodeDetections(bitmap: Bitmap, detections: List<Detection>, checkActive: () -> Unit): List<Face> {
+        if (detections.isEmpty()) return emptyList()
+        return withWorker(checkActive) { worker ->
+            withBgr(bitmap) { image ->
+                detections.map { face ->
+                    checkActive()
+                    Face(face, encodeMeasured(worker, image, face))
+                }
+            }
+        }
+    }
+
+    private fun encodeMeasured(worker: Worker, image: Mat, face: Detection): Encoding =
+        ScanTiming.measured(ScanTiming.ENCODE) { encode(worker.recognizer, image, face) }
+
+    private fun <T> withWorker(checkActive: () -> Unit, block: (Worker) -> T): T {
         checkActive()
         val worker = try {
             workers.take()
@@ -87,21 +112,12 @@ internal class OpenCvFaceEngine @Inject constructor(@ApplicationContext private 
         }
         return try {
             checkActive()
-            withBgr(bitmap) { image ->
-                ScanTiming.measured(ScanTiming.DETECT) { detect(worker.detector, image, checkActive) }.map { face ->
-                    checkActive()
-                    Face(
-                        face,
-                        if (shouldEncode(face)) ScanTiming.measured(ScanTiming.ENCODE) {
-                            encode(worker.recognizer, image, face)
-                        } else null,
-                    )
-                }
-            }
+            block(worker)
         } catch (failure: LinkageError) {
             throw IllegalStateException("OpenCV face runtime or JNI bindings unavailable", failure)
         } finally {
-            workers.put(worker)
+            // We own exactly one slot; nonblocking return stays safe even on interruption.
+            check(workers.offer(worker))
         }
     }
 

@@ -58,6 +58,7 @@ internal fun personSections(
     names: Map<Int, String> = emptyMap(),
     minPhotos: Int? = null,
     showUnclustered: Boolean = false,
+    requireRecurring: Boolean = false,
 ): List<PhotoAlbumSection> {
     if (people.isEmpty()) return emptyList()
     val deduped = people.entries
@@ -70,7 +71,7 @@ internal fun personSections(
         else -> 2
     }
     val recurring = deduped.filter { it.second.size >= threshold || idHasName(it.first, names) }
-    val visible = if (showUnclustered) recurring else recurring.ifEmpty {
+    val visible = if (showUnclustered || requireRecurring) recurring else recurring.ifEmpty {
         deduped.filter { it.second.size >= 2 }.ifEmpty { deduped.take(10) }
     }
     val entries = visible.map { (id, unique, cover) ->
@@ -94,7 +95,7 @@ internal fun personSections(
             id = UNCLUSTERED_FACES,
         )
     }
-    return listOf(PhotoAlbumSection("人物", entries))
+    return if (entries.isEmpty() && requireRecurring) emptyList() else listOf(PhotoAlbumSection("人物", entries))
 }
 
 private fun idHasName(id: Int, names: Map<Int, String>): Boolean = !names[id].isNullOrBlank()

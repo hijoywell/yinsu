@@ -332,14 +332,20 @@ internal object FaceClusters {
         // Attach weak inputs against frozen anchors. Neither an attachment nor its metadata can
         // move a centroid, create a bridge, or make the next attachment score higher.
         val proposals = loose.mapNotNull { face -> proposeSFaceAttachment(face, identities, cannotLinkMap) }
-        val attached = HashSet<Int>()
-        for (samePhoto in proposals.groupBy { it.target to faces[it.index].uri }.values) {
+        val winners = proposals.groupBy { it.target to faces[it.index].uri }.values.mapNotNull { samePhoto ->
             val best = samePhoto.maxBy { it.similarity }
-            if (samePhoto.any {
-                    it !== best && best.similarity - it.similarity < SFACE_CO_OCCURRENCE_MARGIN
-                }
-            ) continue
+            best.takeUnless {
+                samePhoto.any { other -> other !== best && best.similarity - other.similarity < SFACE_CO_OCCURRENCE_MARGIN }
+            }
+        }
+        // Different-photo winners can still conflict. Prefer the stronger proposal and recheck
+        // against members accepted since scoring, without updating the frozen anchor mean.
+        val orderedWinners = if (cannotLinkMap.isEmpty()) winners else winners.sortedByDescending { it.similarity }
+        val attached = HashSet<Int>()
+        for (best in orderedWinners) {
             val target = identities[best.target]
+            val forbidden = cannotLinkMap[best.index]
+            if (forbidden != null && target.members.any { it in forbidden }) continue
             if (target.uris.add(faces[best.index].uri)) {
                 target.members.add(best.index)
                 attached.add(best.index)
@@ -414,8 +420,8 @@ internal object FaceClusters {
                 smaller.add(g)
             }
         }
-        if (established.size < 2) return groups
-        val clashed = computeOutfitClashes(faces)
+        if (established.isEmpty()) return groups
+        val clashed by lazy(LazyThreadSafetyMode.NONE) { computeOutfitClashes(faces) }
 
         fun sameOutingInfo(a: SFaceGroup, b: SFaceGroup): Pair<Boolean, Float> {
             var sameEvent = false
@@ -583,7 +589,8 @@ internal object FaceClusters {
                         continue
                     }
                     if (s > bestSim) {
-                        runnerUp = bestSim
+                        // The runner-up may already be a better, but conflicting, candidate.
+                        runnerUp = max(runnerUp, bestSim)
                         bestSim = s
                         bestIdx = k
                     } else if (s > runnerUp) {

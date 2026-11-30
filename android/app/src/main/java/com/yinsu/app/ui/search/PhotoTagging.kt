@@ -269,7 +269,7 @@ private fun normalizeSearchToken(raw: String): String {
     }
 }
 
-private fun matchKeyword(text: String, keyword: String): Boolean {
+internal fun matchKeyword(text: String, keyword: String): Boolean {
     val label = text.trim().lowercase()
     if (label.isEmpty()) return false
     var idx = label.indexOf(keyword)

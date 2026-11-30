@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Yinsu 搜索页设计稿 v2</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    width: 1340px; background: #E6EBF2; color: #181D26;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+    padding: 28px 40px 32px;
+  }
+  h1 { font-size: 26px; font-weight: 700; }
+  .sub { font-size: 14px; color: #414C5C; margin: 6px 0 24px; }
+  .row { display: flex; gap: 40px; }
+
+  .phone {
+    width: 390px; height: 844px; flex: none; position: relative; overflow: hidden;
+    background: #FAFCFF; border-radius: 44px; border: 9px solid #1B1F27;
+    box-shadow: 0 18px 40px rgba(16, 21, 28, .18);
+  }
+  .cap { width: 390px; margin-top: 14px; font-size: 15px; line-height: 1.6; color: #181D26; }
+  .cap b { color: #1E5FBF; }
+  .cap span { color: #414C5C; }
+
+  .status { height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; font-size: 14px; font-weight: 600; }
+  .status .r { display: flex; align-items: center; gap: 6px; }
+  .sig { display: flex; align-items: flex-end; gap: 2px; height: 12px; }
+  .sig i { width: 3px; background: #181D26; border-radius: 1px; }
+  .sig i:nth-child(1) { height: 4px; } .sig i:nth-child(2) { height: 7px; } .sig i:nth-child(3) { height: 10px; } .sig i:nth-child(4) { height: 12px; }
+  .bat { width: 22px; height: 11px; border: 1.5px solid #181D26; border-radius: 3px; position: relative; }
+  .bat::before { content: ""; position: absolute; left: 2px; top: 2px; bottom: 2px; width: 13px; background: #181D26; border-radius: 1px; }
+  .bat::after { content: ""; position: absolute; right: -4px; top: 3px; width: 2px; height: 5px; background: #181D26; border-radius: 0 1px 1px 0; }
+  .page-title { font-size: 28px; font-weight: 700; padding: 10px 20px 0; }
+  .scroll { height: calc(100% - 44px); overflow: hidden; padding-bottom: 110px; }
+
+  .sec { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px 10px; }
+  .sec h2 { font-size: 17px; font-weight: 600; }
+  .sec h2 small { font-size: 13px; font-weight: 400; color: #414C5C; margin-left: 6px; }
+  .all { font-size: 14px; color: #1E5FBF; display: flex; align-items: center; gap: 2px; }
+
+  /* 横向列表只占一排，右侧渐隐 + 切半的末项提示可滑 */
+  .strip { position: relative; }
+  .strip::after { content: ""; position: absolute; top: 0; bottom: 0; right: 0; width: 28px; background: linear-gradient(to right, rgba(250,252,255,0), #FAFCFF); pointer-events: none; }
+  .people { display: flex; gap: 16px; padding: 0 20px; }
+  .person { width: 68px; flex: none; text-align: center; }
+  .ava { width: 68px; height: 68px; border-radius: 50%; position: relative; overflow: hidden; background: var(--g); border: 1px solid #C1CCD9; }
+  .ava::before { content: ""; position: absolute; width: 42%; height: 42%; border-radius: 50%; background: rgba(255,255,255,.78); left: 29%; top: 17%; }
+  .ava::after { content: ""; position: absolute; width: 86%; height: 48%; border-radius: 50% 50% 0 0; background: rgba(255,255,255,.78); left: 7%; top: 64%; }
+  .person small { display: block; margin-top: 6px; font-size: 13px; color: #414C5C; }
+  .ave { width: 60px; height: 60px; border-radius: 50%; position: relative; overflow: hidden; background: var(--g); border: 1px solid #C1CCD9; }
+  .ave::before { content: ""; position: absolute; width: 42%; height: 42%; border-radius: 50%; background: rgba(255,255,255,.78); left: 29%; top: 17%; }
+  .ave::after { content: ""; position: absolute; width: 86%; height: 48%; border-radius: 50% 50% 0 0; background: rgba(255,255,255,.78); left: 7%; top: 64%; }
+  .pe { text-align: center; }
+  .pe small { display: block; margin-top: 5px; font-size: 12px; color: #414C5C; }
+  .pgrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 0; padding: 0 20px; }
+  .pgrid .pe { display: flex; flex-direction: column; align-items: center; }
+
+  .cats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; padding: 0 20px; }
+  .cat { aspect-ratio: 1; border-radius: 16px; position: relative; overflow: hidden; background: var(--g); }
+  .cats.one { display: flex; padding: 0 20px; }
+  .cats.one .cat { width: 104px; flex: none; }
+  .cat .ico { position: absolute; font-size: 44px; left: 50%; top: 42%; transform: translate(-50%, -50%); filter: drop-shadow(0 4px 6px rgba(0,0,0,.18)); }
+  .cat .lb { position: absolute; left: 0; right: 0; bottom: 0; padding: 26px 10px 8px; color: #fff; font-size: 14px; font-weight: 600;
+    background: linear-gradient(to bottom, rgba(0,0,0,0), rgba(0,0,0,.42)); }
+  .cat .lb small { float: right; font-weight: 400; font-size: 12px; opacity: .9; }
+
+  .cards { display: flex; gap: 10px; padding: 0 20px; }
+  .card { width: 150px; height: 104px; flex: none; border-radius: 16px; position: relative; overflow: hidden; background: var(--g); border: 1px solid rgba(0,0,0,.05); }
+  .card .ico { position: absolute; font-size: 34px; left: 12px; top: 12px; filter: drop-shadow(0 3px 4px rgba(0,0,0,.2)); }
+  .card .lb { position: absolute; left: 12px; bottom: 8px; color: #fff; font-size: 15px; font-weight: 600; text-shadow: 0 1px 3px rgba(0,0,0,.4); }
+  .card .lb small { display: block; font-size: 12px; font-weight: 400; }
+
+  .fold { margin: 22px 20px 0; height: 48px; border-radius: 24px; background: #E9F0FA; display: flex; align-items: center; justify-content: center;
+    font-size: 14px; color: #1E5FBF; gap: 4px; }
+
+  .dock { position: absolute; left: 0; right: 0; bottom: 0; height: 120px; padding: 0 16px 14px;
+    display: flex; align-items: flex-end; gap: 10px;
+    background: linear-gradient(to bottom, rgba(250,252,255,0), #FAFCFF 42%); }
+  .pill { height: 52px; border-radius: 26px; background: #E9F0FA; box-shadow: 0 6px 18px rgba(16,21,28,.16); }
+  .search { flex: 1; display: flex; align-items: center; gap: 8px; padding: 0 16px; color: #414C5C; font-size: 16px; }
+  .cancel { background: #FAFCFF; padding: 0 20px; display: flex; align-items: center; font-size: 16px; font-weight: 500; }
+
+  .bar { height: 56px; display: flex; align-items: center; padding: 0 8px; gap: 4px; }
+  .back { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 26px; }
+  .bar h2 { font-size: 19px; font-weight: 600; flex: 1; }
+  .meta { padding: 0 20px 12px; font-size: 13px; color: #414C5C; }
+  .group { padding: 12px 20px 8px; font-size: 13px; color: #414C5C; }
+</style>
+</head>
+<body>
+<h1>搜索页 · 设计稿 v3</h1>
+<div class="sub">首页每个分区只占一排，可左右滑动，也可点「全部」看整页；从「全部」返回回到搜索首页。示意照片与张数均为占位数据。</div>
+<div class="row">
+
+  <!-- ① 首页 -->
+  <div>
+    <div class="phone">
+      <div class="status"><span>9:41</span><span class="r"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="bat"></span></span></div>
+      <div class="scroll">
+        <div class="page-title">搜索</div>
+        <div class="sec"><h2>人物<small>86 位</small></h2><span class="all">全部 ›</span></div>
+        <div class="strip">
+          <div class="people">
+            <div class="person"><div class="ava" style="--g:linear-gradient(160deg,#F6B6C6,#E06A8F)"></div><small>384张</small></div>
+            <div class="person"><div class="ava" style="--g:linear-gradient(160deg,#9CCBFF,#4F8FE0)"></div><small>96张</small></div>
+            <div class="person"><div class="ava" style="--g:linear-gradient(160deg,#C9B8F5,#8A6CDB)"></div><small>55张</small></div>
+            <div class="person"><div class="ava" style="--g:linear-gradient(160deg,#FFD9A6,#F09A4A)"></div><small>47张</small></div>
+            <div class="person"><div class="ava" style="--g:linear-gradient(160deg,#B5E8CF,#4FB98A)"></div><small>25张</small></div>
+          </div>
+        </div>
+        <div class="sec"><h2>智能分类<small>12 类</small></h2><span class="all">全部 ›</span></div>
+        <div class="strip">
+          <div class="cats one" id="ch"></div>
+        </div>
+        <div class="sec"><h2>地点<small>34 处</small></h2><span class="all">全部 ›</span></div>
+        <div class="strip">
+          <div class="cards">
+            <div class="card" style="--g:linear-gradient(160deg,#9ED8C4,#3D8F78)"><span class="ico">🏞️</span><div class="lb">甘南<small>86张</small></div></div>
+            <div class="card" style="--g:linear-gradient(160deg,#A8D4F5,#3C7FC0)"><span class="ico">🌊</span><div class="lb">青海<small>54张</small></div></div>
+            <div class="card" style="--g:linear-gradient(160deg,#F4D7A8,#CC9440)"><span class="ico">🏯</span><div class="lb">兰州<small>31张</small></div></div>
+          </div>
+        </div>
+        <div class="sec"><h2>时间<small>18 组</small></h2><span class="all">全部 ›</span></div>
+        <div class="strip">
+          <div class="cards">
+            <div class="card" style="--g:linear-gradient(160deg,#D4C4F3,#8162C9)"><div class="lb">2025年<small>402张</small></div></div>
+            <div class="card" style="--g:linear-gradient(160deg,#C6D9C9,#5F9267)"><div class="lb">2024年<small>511张</small></div></div>
+            <div class="card" style="--g:linear-gradient(160deg,#F5CFC0,#C97A56)"><div class="lb">10月<small>73张</small></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="dock">
+        <div class="pill search"><span>🔍</span><span>搜索时间、地点、分类…</span></div>
+        <div class="pill cancel">取消</div>
+      </div>
+    </div>
+    <div class="cap"><b>① 搜索首页</b><br><span>人物、智能分类、地点、时间各占一排，一屏放得下。每排可左右滑动，也可点「全部」。</span></div>
+  </div>
+
+  <!-- ② 人物全部 -->
+  <div>
+    <div class="phone">
+      <div class="status"><span>9:41</span><span class="r"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="bat"></span></span></div>
+      <div class="scroll" style="padding-bottom: 8px">
+        <div class="bar"><div class="back">‹</div><h2>人物</h2></div>
+        <div class="meta">按出镜张数从多到少排列</div>
+        <div class="group">经常出现 · 16 位</div>
+        <div class="pgrid" id="pg1"></div>
+        <div class="group">偶尔出现 · 58 位</div>
+        <div class="pgrid" id="pg2"></div>
+        <div class="fold">仅出现过 1 次的 12 位 ›</div>
+      </div>
+    </div>
+    <div class="cap"><b>② 人物 · 全部</b><br><span>整页四列头像网格，一屏看十几位。只出现过一次的默认折叠，避免 100 多个零碎人物淹没常用的。</span></div>
+  </div>
+
+  <!-- ③ 智能分类全部 -->
+  <div>
+    <div class="phone">
+      <div class="status"><span>9:41</span><span class="r"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="bat"></span></span></div>
+      <div class="scroll" style="padding-bottom: 8px">
+        <div class="bar"><div class="back">‹</div><h2>智能分类</h2></div>
+        <div class="meta">按照片内容自动整理，按张数从多到少排列</div>
+        <div class="cats" id="cg"></div>
+      </div>
+    </div>
+    <div class="cap"><b>③ 智能分类 · 全部</b><br><span>12 类一屏放完，同样返回到搜索首页。地点、时间的「全部」页是同样的布局。</span></div>
+  </div>
+
+</div>
+<script>
+  const pa = ["linear-gradient(160deg,#F6B6C6,#E06A8F)","linear-gradient(160deg,#9CCBFF,#4F8FE0)","linear-gradient(160deg,#C9B8F5,#8A6CDB)",
+              "linear-gradient(160deg,#FFD9A6,#F09A4A)","linear-gradient(160deg,#B5E8CF,#4FB98A)","linear-gradient(160deg,#F7C4A8,#DB7F5A)",
+              "linear-gradient(160deg,#BFE3F7,#5BA3D0)","linear-gradient(160deg,#E0D0F8,#9B7FD0)"];
+  const counts1 = ["384张","96张","55张","47张","25张","22张","19张","13张","11张","9张","7张","6张","5张","5张","4张","4张"];
+  const counts2 = ["3张","3张","3张","2张","2张","2张","2张","2张","2张","2张","2张","2张"];
+  const pe = (c, i) => `<div class="pe"><div class="ave" style="--g:${pa[(i * 3 + 1) % pa.length]}"></div><small>${c}</small></div>`;
+  document.getElementById("pg1").innerHTML = counts1.map(pe).join("");
+  document.getElementById("pg2").innerHTML = counts2.map((c, i) => pe(c, i + 9)).join("");
+
+  const cats = [
+    ["儿童","212","🧒","#FBD0DC,#EE8AA6"], ["风景","128","🏔️","#8FC5F2,#3F79B8"], ["美食","54","🍜","#FFC9A3,#E86A3A"],
+    ["动物","36","🐑","#D9C7A6,#A88A5C"], ["交通","22","🚗","#B9C6D8,#6B7E99"], ["自拍","18","🤳","#C9B8F5,#8A6CDB"],
+    ["合影","15","👥","#B5E8CF,#4FB98A"], ["学习","12","📚","#F4D7A8,#CC9440"], ["植物","10","🌿","#9ED8C4,#3D8F78"],
+    ["证件","9","🪪","#D7E7FE,#7FA8DD"], ["数码","6","💻","#A8D4F5,#3C7FC0"], ["截图","4","🖥️","#D4C4F3,#8162C9"],
+  ];
+  document.getElementById("cg").innerHTML = cats.map(([n, c, e, g]) =>
+    `<div class="cat" style="--g:linear-gradient(160deg,${g})"><span class="ico">${e}</span><div class="lb">${n}<small>${c}</small></div></div>`).join("");
+  document.getElementById("ch").innerHTML = cats.slice(0, 6).map(([n, c, e, g]) =>
+    `<div class="cat" style="--g:linear-gradient(160deg,${g})"><span class="ico">${e}</span><div class="lb">${n}<small>${c}</small></div></div>`).join("");
+</script>
+</body>
+</html>

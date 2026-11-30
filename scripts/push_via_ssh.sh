@@ -14,10 +14,11 @@ tar czf - \
   --exclude='android/.gradle' \
   --exclude='ios/Pods' \
   --exclude='ios/.symlinks' \
-  . | ssh -p "${REMOTE_PORT}" -o StrictHostKeyChecking=no "${REMOTE_USER}@${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR} && tar xzf - -C ${REMOTE_DIR}"
+  --exclude='.git-rewrite' \
+  . | ssh -p "${REMOTE_PORT}" -o StrictHostKeyChecking=no "${REMOTE_USER}@${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR} && rm -rf ${REMOTE_DIR}/.git-rewrite && tar xzf - -C ${REMOTE_DIR}"
 
-echo "==> Running git add, commit, and push on remote server..."
+echo "==> Running git add, commit, and force push on remote server..."
 ssh -p "${REMOTE_PORT}" -o StrictHostKeyChecking=no "${REMOTE_USER}@${REMOTE_HOST}" \
-  "cd ${REMOTE_DIR} && git add -A && (git diff --cached --quiet || git commit -m 'Sync repository workspace from local') && git push origin main"
+  "cd ${REMOTE_DIR} && git add -A && (git diff --cached --quiet || git commit -m 'Sync repository workspace from local') && git push origin main --force"
 
-echo "==> Successfully pushed to GitHub via ${REMOTE_HOST}!"
+echo "==> Successfully force-pushed to GitHub via ${REMOTE_HOST}!"

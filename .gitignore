@@ -29,6 +29,7 @@ Pods/
 .DS_Store
 Thumbs.db
 desktop.ini
+.git-rewrite/
 
 # ---- 临时 / 中间产物 ----
 _t.zip

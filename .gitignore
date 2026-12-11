@@ -38,3 +38,19 @@ _work*
 _bird*
 *.tmp
 *.bak
+__pycache__/
+*.pyc
+
+# Local gallery index and face-export artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3-shm
+*.sqlite3-wal
+*.bin
+*.npy
+*.npz

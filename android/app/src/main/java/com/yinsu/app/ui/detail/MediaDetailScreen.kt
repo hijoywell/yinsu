@@ -127,13 +127,13 @@ class DetailViewModel @Inject constructor(
         if (path.startsWith("content://")) android.net.Uri.parse(path)
         else media.downloadUrl(path)
 
-    fun thumbUrl(path: String, size: Int = 1280): Any =
-        if (path.startsWith("content://")) android.net.Uri.parse(path)
-        else media.cloudThumb(path, size)
+    fun thumbUrl(item: MediaItem, size: Int = 1280): Any =
+        if (item.path.startsWith("content://")) android.net.Uri.parse(item.path)
+        else media.cloudThumb(item, size)
 
     fun filmstripModel(item: MediaItem): Any =
         if (item.path.startsWith("content://")) LocalThumb(item.path, item.isVideo, 256)
-        else media.cloudThumb(item.path, 400)
+        else media.cloudThumb(item, 400)
 
     fun videoPreviewUrl(path: String): String = media.previewUrl(path)
     fun downloadUrl(path: String): String = media.downloadUrl(path)
@@ -552,7 +552,7 @@ fun MediaDetailScreen(
                 VideoPlayerView(
                     item = item,
                     previewModel = vm.filmstripModel(item),
-                    posterModel = viewerRequest(vm.thumbUrl(item.path), isLocalVideo),
+                    posterModel = viewerRequest(vm.thumbUrl(item), isLocalVideo),
                     videoUrl = if (isLocalVideo) item.path else vm.videoPreviewUrl(item.path),
                     fallbackUrl = if (isLocalVideo) null else vm.downloadUrl(item.path),
                     authHeaders = vm.authHeaders(),

@@ -17,7 +17,13 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.io.InterruptedIOException
+import java.net.NoRouteToHostException
+import java.net.UnknownHostException
 import android.content.IntentSender
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -38,21 +44,16 @@ data class TransferProgress(
 /** 0=本地，1=云端 */
 enum class GallerySource { Local, Cloud }
 
-data class GalleryUiState(
+internal data class GalleryUiState(
     val source: GallerySource = GallerySource.Local,
     val localItems: List<MediaItem> = emptyList(),
-    val cloudItems: List<MediaItem> = emptyList(),
-    val total: Int = 0,
-    val loading: Boolean = false,
+    val cloud: CloudGalleryPaging = CloudGalleryPaging(),
     val loadingLocal: Boolean = false,
     val localError: String? = null,
-    val loadingMore: Boolean = false,
-    val error: String? = null,
     val selectMode: Boolean = false,
     val selected: Set<String> = emptySet(),
-    val zoomTier: Int = 1, // Default to five columns; pinch-out can still switch to three.
+    val zoom: GalleryZoomSelection = GalleryZoomSelection(),
     val transfer: TransferProgress = TransferProgress(),
-    val hasMore: Boolean = true,
 )
 
 @HiltViewModel
@@ -64,7 +65,7 @@ class GalleryViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(GalleryUiState())
-    val ui: StateFlow<GalleryUiState> = _ui.asStateFlow()
+    internal val ui: StateFlow<GalleryUiState> = _ui.asStateFlow()
 
     private val _selectEvents = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val selectEvents: SharedFlow<String> = _selectEvents
@@ -73,47 +74,50 @@ class GalleryViewModel @Inject constructor(
     private val _selectDeleteRequest = MutableStateFlow<IntentSender?>(null)
     val selectDeleteRequest: StateFlow<IntentSender?> = _selectDeleteRequest.asStateFlow()
 
-    private var localLoad: kotlinx.coroutines.Job? = null
+    private var localLoad: Job? = null
     private var localLoaded = false
-    private var cloudPage = 0
-    private val pageSize = 100
+    private var cloudJob: Job? = null
+    private var cloudProbe: Job? = null
+    private var cloudBase = connection.state.value.baseUrl
+    private var pendingRefresh = false
 
     val conn = connection.state
 
     init {
         viewModelScope.launch {
+            var previousPhase = ConnectionPhase.Idle
             connection.state.collect { st ->
+                syncCloudBase(st.baseUrl)
                 if (st.phase == ConnectionPhase.Connected) {
-                    if (_ui.value.cloudItems.isEmpty() && !_ui.value.loading) loadCloud(silent = true)
+                    maybeLoadCloud(recovered = previousPhase != ConnectionPhase.Connected)
                 }
+                previousPhase = st.phase
             }
         }
     }
 
-    fun setZoomTier(tier: Int) {
-        if (tier != _ui.value.zoomTier) {
-            _ui.value = _ui.value.copy(zoomTier = tier.coerceAtLeast(0))
-        }
+    fun setZoomTier(landscape: Boolean, tier: Int) {
+        _ui.update { state -> state.copy(zoom = state.zoom.withTier(landscape, tier)) }
     }
 
     fun switchSource(source: GallerySource) {
         if (source == _ui.value.source) return
         _ui.value = _ui.value.copy(source = source, selected = emptySet(), selectMode = false)
-        when (source) {
-            GallerySource.Local -> loadLocal(force = true)
-            GallerySource.Cloud -> loadCloud()
-        }
+        if (source == GallerySource.Local) loadLocal(force = true)
+        // The cloud lifecycle effect rechecks the connection on tab entry and on resume.
     }
 
     fun removeDeletedMedia(path: String) {
-        val state = _ui.value
-        val cloud = state.cloudItems.filterNot { it.path == path }
-        _ui.value = state.copy(
-            localItems = state.localItems.filterNot { it.path == path },
-            cloudItems = cloud,
-            total = (state.total - (state.cloudItems.size - cloud.size)).coerceAtLeast(0),
-            selected = state.selected - path,
-        )
+        val wasCloudItem = _ui.value.cloud.items.any { it.path == path }
+        _ui.update { state ->
+            state.copy(
+                localItems = state.localItems.filterNot { it.path == path },
+                cloud = state.cloud.remove(path),
+                selected = state.selected - path,
+            )
+        }
+        // Deletion still uses stock; rebuild the companion index before continuing its offset chain.
+        if (wasCloudItem) requestCloudRefresh(afterMutation = true)
     }
 
     /**
@@ -149,57 +153,126 @@ class GalleryViewModel @Inject constructor(
         }
     }
 
-    fun loadCloud(silent: Boolean = false) {
-        if (_ui.value.loading) return
-        viewModelScope.launch {
-            _ui.value = _ui.value.copy(
-                loading = true,
-                error = if (silent) _ui.value.error else null,
-            )
-            cloudPage = 0
-            runCatching { media.listCloud("all", 0, pageSize) }
-                .onSuccess { (list, total) ->
-                    _ui.value = _ui.value.copy(
-                        cloudItems = list,
-                        total = total,
-                        loading = false,
-                        error = null,
-                        hasMore = list.size >= pageSize,
-                    )
-                }
-                .onFailure { e ->
-                    _ui.value = _ui.value.copy(loading = false, error = friendly(e))
-                }
+    fun onCloudVisible() {
+        if (_ui.value.source != GallerySource.Cloud) return
+        connection.startProbe()
+        when (conn.value.phase) {
+            ConnectionPhase.Connected -> maybeLoadCloud()
+            ConnectionPhase.Disconnected, ConnectionPhase.Idle -> if (cloudProbe?.isActive != true) {
+                cloudProbe = viewModelScope.launch { connection.probeOnce() }
+            }
+            ConnectionPhase.Probing -> Unit
         }
     }
 
-    fun loadMoreCloud() {
-        val s = _ui.value
-        if (s.source != GallerySource.Cloud || !s.hasMore || s.loading || s.loadingMore) return
-        viewModelScope.launch {
-            _ui.value = _ui.value.copy(loadingMore = true)
-            cloudPage += 1
-            runCatching { media.listCloud("all", cloudPage * pageSize, pageSize) }
-                .onSuccess { (list, _) ->
-                    val existing = _ui.value.cloudItems.map { it.path }.toSet()
-                    val merged = _ui.value.cloudItems + list.filter { it.path !in existing }
-                    _ui.value = _ui.value.copy(
-                        cloudItems = merged,
-                        loadingMore = false,
-                        hasMore = list.size >= pageSize,
-                    )
-                }
-                .onFailure {
-                    cloudPage -= 1
-                    _ui.value = _ui.value.copy(loadingMore = false)
-                }
+    fun reconnectCloud() = startCloudLoad(CloudGalleryLoad.First, checkConnection = true)
+
+    private fun maybeLoadCloud(recovered: Boolean = false) {
+        syncCloudBase(conn.value.baseUrl)
+        val current = _ui.value
+        if (conn.value.phase == ConnectionPhase.Connected && current.source == GallerySource.Cloud &&
+            current.cloud.endpoint == null && (current.cloud.firstError == null ||
+                (recovered && current.cloud.firstError.offline))
+        ) startCloudLoad(CloudGalleryLoad.First)
+    }
+
+    private fun syncCloudBase(base: String) {
+        if (cloudBase == base) return
+        cloudBase = base
+        pendingRefresh = false
+        cloudJob?.cancel()
+        _ui.update { state ->
+            if (state.source == GallerySource.Cloud) {
+                state.copy(cloud = CloudGalleryPaging(), selected = emptySet(), selectMode = false)
+            } else state.copy(cloud = CloudGalleryPaging())
         }
     }
 
-    fun refresh() {
+    private fun startCloudLoad(
+        load: CloudGalleryLoad,
+        refresh: Boolean = false,
+        retry: Boolean = false,
+        checkConnection: Boolean = false,
+    ) {
+        val base = conn.value.baseUrl
+        syncCloudBase(base)
+        val current = _ui.value
+        if (current.source != GallerySource.Cloud) return
+        if (!checkConnection && conn.value.phase != ConnectionPhase.Connected) return
+        val started = current.cloud.begin(load, retry) ?: return
+        _ui.update { it.copy(cloud = started) }
+        cloudJob = viewModelScope.launch {
+            try {
+                if (checkConnection && conn.value.phase != ConnectionPhase.Connected) {
+                    connection.startProbe()
+                    connection.probeOnce()
+                }
+                if (base != conn.value.baseUrl) return@launch
+                if (conn.value.phase != ConnectionPhase.Connected) {
+                    updateCloudFailure(base, CloudGalleryFailure.Offline)
+                    return@launch
+                }
+                val append = load == CloudGalleryLoad.Append
+                val page = media.listCloud(
+                    baseUrl = base,
+                    offset = if (append) started.nextOffset else 0,
+                    refresh = refresh,
+                    endpoint = if (append) started.endpoint else null,
+                )
+                if (base != conn.value.baseUrl) return@launch
+                _ui.update { state ->
+                    val updated = state.cloud.succeed(page)
+                    state.copy(
+                        cloud = updated,
+                        selected = if (!append && state.source == GallerySource.Cloud) {
+                            state.selected.intersect(updated.items.mapTo(HashSet()) { it.path })
+                        } else state.selected,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val failure = when {
+                    e is ApiAuthException -> CloudGalleryFailure(friendly(e))
+                    conn.value.phase == ConnectionPhase.Disconnected || e is NoRouteToHostException ||
+                        e is UnknownHostException -> CloudGalleryFailure.Offline
+                    e is InterruptedIOException -> CloudGalleryFailure("连接超时，请重试")
+                    else -> CloudGalleryFailure(friendly(e))
+                }
+                updateCloudFailure(base, failure)
+            } finally {
+                if (base == conn.value.baseUrl && pendingRefresh) {
+                    pendingRefresh = false
+                    requestCloudRefresh()
+                }
+            }
+        }
+    }
+
+    private fun updateCloudFailure(base: String, failure: CloudGalleryFailure) {
+        if (base == conn.value.baseUrl) _ui.update { it.copy(cloud = it.cloud.fail(failure)) }
+    }
+
+    fun loadMoreCloud() = startCloudLoad(CloudGalleryLoad.Append)
+
+    fun retryMoreCloud() = startCloudLoad(CloudGalleryLoad.Append, retry = true, checkConnection = true)
+
+    private fun requestCloudRefresh(afterMutation: Boolean = false) {
+        when (_ui.value.cloud.loading) {
+            CloudGalleryLoad.Append -> pendingRefresh = true
+            CloudGalleryLoad.First -> if (afterMutation) pendingRefresh = true
+            null -> startCloudLoad(CloudGalleryLoad.First, refresh = true, checkConnection = true)
+        }
+    }
+
+    fun refresh() = refreshSource(afterMutation = false)
+
+    fun refreshAfterMutation() = refreshSource(afterMutation = true)
+
+    private fun refreshSource(afterMutation: Boolean) {
         when (_ui.value.source) {
             GallerySource.Local -> loadLocal(force = true)
-            GallerySource.Cloud -> loadCloud()
+            GallerySource.Cloud -> requestCloudRefresh(afterMutation)
         }
     }
 
@@ -207,10 +280,10 @@ class GalleryViewModel @Inject constructor(
     val currentItems: List<MediaItem>
         get() = when (_ui.value.source) {
             GallerySource.Local -> _ui.value.localItems
-            GallerySource.Cloud -> _ui.value.cloudItems
+            GallerySource.Cloud -> _ui.value.cloud.items
         }
 
-    fun cloudThumbUrl(path: String, size: Int = 400): String = media.cloudThumb(path, size)
+    fun cloudThumbUrl(item: MediaItem, size: Int = 400): String = media.cloudThumb(item, size)
 
     // ---------- 多选 ----------
 
@@ -280,9 +353,7 @@ class GalleryViewModel @Inject constructor(
                 )
                 runCatching {
                     files.download(item.path) { received, total ->
-                        _ui.value = _ui.value.copy(
-                            transfer = _ui.value.transfer.copy(current = received, total = total),
-                        )
+                        _ui.update { it.copy(transfer = it.transfer.copy(current = received, total = total)) }
                     }
                 }.onSuccess { ok++ }.onFailure { fail++ }
             }
@@ -349,7 +420,7 @@ class GalleryViewModel @Inject constructor(
                 _selectEvents.tryEmit(
                     if (failed == 0) "已删除 ${remote.size} 项" else "已删除 $ok 项，$failed 项失败",
                 )
-                refresh()
+                refreshAfterMutation()
                 return@launch
             }
             if (local.isNotEmpty() && Build.VERSION.SDK_INT >= 30) {

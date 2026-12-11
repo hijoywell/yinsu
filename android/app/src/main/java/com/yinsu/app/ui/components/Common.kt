@@ -2,6 +2,7 @@ package com.yinsu.app.ui.components
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -14,6 +15,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -247,9 +251,7 @@ fun TransferPanel(
     }
 }
 
-/**
- * 悬浮胶囊底部导航（iOS 18 风格，材质为 M3 深色表面）。
- */
+/** Floating navigation with a tinted surface fallback when background blur is unavailable. */
 @Composable
 fun FloatingNavBar(
     items: List<NavItem>,
@@ -257,14 +259,20 @@ fun FloatingNavBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     vertical: Boolean = false,
+    backdrop: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
     val isLight = cs.surface.luminanceApprox() > 0.5f
-    val barBg = if (isLight) {
-        cs.surface.copy(alpha = 0.80f)
-    } else {
-        cs.surfaceContainerHigh.copy(alpha = 0.82f)
-    }
+    val base = if (isLight) cs.surfaceContainer else cs.surfaceContainerHigh
+    val barBg = lerp(base, cs.primary, if (isLight) 0.13f else 0.09f)
+        .copy(alpha = if (isLight) 0.76f else 0.82f)
+    val barEdge = Brush.verticalGradient(
+        listOf(Color.White.copy(alpha = if (isLight) 0.9f else 0.28f),
+            cs.outline.copy(alpha = if (isLight) 0.42f else 0.52f)),
+    )
+    val barSheen = Brush.verticalGradient(
+        listOf(Color.White.copy(alpha = if (isLight) 0.22f else 0.07f), Color.Transparent),
+    )
     val barShape = RoundedCornerShape(30.dp)
     val config = LocalConfiguration.current
     val fixedBarWidth = (minOf(config.screenWidthDp, config.screenHeightDp) - 56)
@@ -283,20 +291,14 @@ fun FloatingNavBar(
         Surface(
             modifier = Modifier
                 .width(if (vertical) 58.dp else fixedBarWidth)
-                .shadow(
-                    elevation = 8.dp,
-                    shape = barShape,
-                    clip = false,
-                    ambientColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.12f),
-                    spotColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.16f),
-                ),
+                .shadow(10.dp, barShape, clip = false)
+                .clip(barShape)
+                .then(backdrop)
+                .background(barBg)
+                .background(barSheen)
+                .border(1.dp, barEdge, barShape),
             shape = barShape,
-            color = barBg,
-            border = androidx.compose.foundation.BorderStroke(
-                0.7.dp,
-                if (isLight) androidx.compose.ui.graphics.Color.White.copy(alpha = 0.65f)
-                else cs.outlineVariant.copy(alpha = 0.45f),
-            ),
+            color = Color.Transparent,
         ) {
             if (vertical) {
                 Column(Modifier.height(NavigationBarSizes.railHeight).padding(5.dp)) {

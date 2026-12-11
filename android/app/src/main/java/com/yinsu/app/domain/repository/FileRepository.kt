@@ -19,6 +19,8 @@ import okhttp3.RequestBody
 import okio.BufferedSink
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -175,29 +177,121 @@ class FileRepository @Inject constructor(
         file: File,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ) = withContext(Dispatchers.IO) {
-        val mime = "application/octet-stream".toMediaType()
-        val body = ProgressRequestBody(file, mime, onProgress)
-        val multipart = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("file", file.name, body)
-            .build()
-        client.postForm("/api/v1/files/upload", mapOf("path" to dirPath), multipart)
+        uploadStream(
+            dirPath = dirPath,
+            name = file.name,
+            size = file.length(),
+            open = { file.inputStream() },
+            onProgress = onProgress,
+        )
+    }
+
+    /**
+     * 流式上传，避免 SAF / 媒体库文件先落一份临时副本。
+     * size 未知时传 -1，服务端仍可通过 chunked 方式接收。
+     */
+    suspend fun uploadStream(
+        dirPath: String,
+        name: String,
+        size: Long,
+        open: () -> InputStream,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ) = withContext(Dispatchers.IO) {
+        var temp: File? = null
+        try {
+            // 长度未知时先落一份缓存，避免服务端需要处理 chunked 上传。
+            val length: Long
+            val opener: () -> InputStream
+            if (size >= 0) {
+                length = size
+                opener = open
+            } else {
+                val cached = File.createTempFile("yinsu_upload_", ".tmp", context.cacheDir)
+                temp = cached
+                open().use { input -> cached.outputStream().use { input.copyTo(it) } }
+                length = cached.length()
+                opener = { cached.inputStream() }
+            }
+            val body = StreamRequestBody(length, mimeForName(name).toMediaType(), opener, onProgress)
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", name, body)
+                .build()
+            client.postFormTransfer("/api/v1/files/upload", mapOf("path" to dirPath), multipart)
+        } finally {
+            temp?.delete()
+        }
         Unit
     }
 
-    private class ProgressRequestBody(
-        private val file: File,
+    /** 下载远端文件到调用方提供的输出流（本机 SAF 文件、临时文件等）。 */
+    suspend fun downloadTo(
+        remotePath: String,
+        output: OutputStream,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): Long = withContext(Dispatchers.IO) {
+        val url = service.downloadUrl(remotePath)
+        val req = Request.Builder().url(url).get().build()
+        val resp = client.transferClientRef.newCall(req).execute()
+        if (!resp.isSuccessful) throw IOException("下载失败: HTTP ${resp.code}")
+        val body = resp.body ?: throw IOException("下载失败: 空响应")
+        val total = body.contentLength()
+        output.use { out ->
+            body.byteStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                var received = 0L
+                var last = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    received += n
+                    if (received - last > 512 * 1024) {
+                        last = received
+                        onProgress(received, total)
+                    }
+                }
+                out.flush()
+                onProgress(received, total)
+                received
+            }
+        }
+    }
+
+    fun mimeForName(name: String): String {
+        val lower = name.lowercase()
+        return when {
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".heic") || lower.endsWith(".heif") -> "image/heic"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".mp4") -> "video/mp4"
+            lower.endsWith(".mov") -> "video/quicktime"
+            lower.endsWith(".mkv") -> "video/x-matroska"
+            lower.endsWith(".wav") -> "audio/wav"
+            lower.endsWith(".mp3") -> "audio/mpeg"
+            lower.endsWith(".m4a") -> "audio/mp4"
+            lower.endsWith(".txt") -> "text/plain"
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".pdf") -> "application/pdf"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private class StreamRequestBody(
+        private val size: Long,
         private val contentType: okhttp3.MediaType,
+        private val open: () -> InputStream,
         private val onProgress: (Long, Long) -> Unit,
     ) : RequestBody() {
         override fun contentType() = contentType
-        override fun contentLength() = file.length()
+        override fun contentLength() = size
 
         override fun writeTo(sink: BufferedSink) {
-            val total = file.length()
             var written = 0L
             var last = 0L
-            file.inputStream().use { input ->
+            open().use { input ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val n = input.read(buf)
@@ -206,11 +300,11 @@ class FileRepository @Inject constructor(
                     written += n
                     if (written - last > 512 * 1024) {
                         last = written
-                        onProgress(written, total)
+                        onProgress(written, size)
                     }
                 }
             }
-            onProgress(written, total)
+            onProgress(written, size)
         }
     }
 }

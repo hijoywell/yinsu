@@ -55,8 +55,10 @@ data class PairResponse(val token: String = "")
 /** GET /api/v1/media */
 @Serializable
 data class MediaListDto(
-    val items: List<MediaItemDto> = emptyList(),
-    val total: Int = 0,
+    val items: List<MediaItemDto>,
+    val total: Int,
+    val offset: Int? = null,
+    val limit: Int? = null,
 )
 
 @Serializable

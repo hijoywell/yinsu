@@ -14,8 +14,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -35,21 +37,21 @@ class ConnectionRepository @Inject constructor(
     private val _state = MutableStateFlow(ConnectionState())
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
 
-    @Volatile
-    private var probeJob: kotlinx.coroutines.Job? = null
+    private val probeLock = Any()
+    private var probeJob: kotlinx.coroutines.Job? = null // guarded by probeLock
+    private var probeGeneration = 0L // guarded by probeLock
 
     /** 应用启动时恢复会话 */
     suspend fun restore() {
         val saved = tokenStore.load()
         val s = settings.current()
         val base = saved?.baseUrl ?: "http://${s.lastHost}:${s.lastPort}"
-        api.updateSession(base, saved?.token.orEmpty())
-        _state.value = _state.value.copy(baseUrl = base)
+        updateProbeTarget(base, saved?.token.orEmpty())
         startProbe()
     }
 
-    fun startProbe(intervalMs: Long = 5_000) {
-        if (probeJob?.isActive == true) return
+    fun startProbe(intervalMs: Long = 5_000) = synchronized(probeLock) {
+        if (probeJob?.isActive == true) return@synchronized
         probeJob = scope.launch {
             while (isActive) {
                 probeOnce()
@@ -58,33 +60,45 @@ class ConnectionRepository @Inject constructor(
         }
     }
 
-    fun stopProbe() {
+    private fun stopProbe() = synchronized(probeLock) {
         probeJob?.cancel()
         probeJob = null
+        probeGeneration++
+        Unit
     }
 
     suspend fun probeOnce() {
-        _state.value = _state.value.copy(phase = ConnectionPhase.Probing)
-        val base = _state.value.baseUrl
-        val ok = api.health(base)
-        if (ok) {
-            _state.value = _state.value.copy(
-                phase = ConnectionPhase.Connected,
-                message = null,
-            )
-        } else {
-            _state.value = _state.value.copy(
-                phase = ConnectionPhase.Disconnected,
-                message = "无法连接 ${base}",
-            )
+        val (base, generation) = synchronized(probeLock) {
+            val current = _state.value
+            // Keep the last good connection until this probe actually fails.
+            if (current.phase != ConnectionPhase.Connected) {
+                _state.update { it.copy(phase = ConnectionPhase.Probing) }
+            }
+            current.baseUrl to ++probeGeneration
         }
+        // Onboarding and manual refresh can call from Main. health() uses blocking OkHttp.
+        val ok = withContext(Dispatchers.IO) { api.health(base) }
+        synchronized(probeLock) {
+            if (generation != probeGeneration) return
+            _state.update {
+                it.copy(
+                    phase = if (ok) ConnectionPhase.Connected else ConnectionPhase.Disconnected,
+                    message = if (ok) null else "无法连接 $base",
+                )
+            }
+        }
+    }
+
+    private fun updateProbeTarget(base: String, token: String) = synchronized(probeLock) {
+        probeGeneration++
+        api.updateSession(base, token)
+        _state.update { it.copy(baseUrl = base, phase = ConnectionPhase.Probing, message = null) }
     }
 
     /** 手动指定地址（局域网模式） */
     suspend fun setBaseUrl(baseUrl: String) {
         val normalized = baseUrl.trimEnd('/')
-        api.updateSession(normalized, tokenStore.load()?.token.orEmpty())
-        _state.value = _state.value.copy(baseUrl = normalized)
+        updateProbeTarget(normalized, tokenStore.load()?.token.orEmpty())
         val host = normalized.removePrefix("http://").substringBefore(":").substringBefore("/")
         val port = normalized.substringAfter(":", "8080").substringBefore("/").toIntOrNull() ?: 8080
         settings.setHostPort(host, port)
@@ -150,8 +164,11 @@ class ConnectionRepository @Inject constructor(
     suspend fun disconnect() {
         stopProbe()
         tokenStore.clear()
-        api.clearToken()
-        _state.value = _state.value.copy(phase = ConnectionPhase.Disconnected, deviceName = null)
+        synchronized(probeLock) {
+            probeGeneration++
+            api.clearToken()
+            _state.update { it.copy(phase = ConnectionPhase.Disconnected, deviceName = null) }
+        }
     }
 
     data class ConnectInfo(val ssid: String, val host: String, val port: Int, val pin: String?)

@@ -1,5 +1,6 @@
 package com.yinsu.app.ui.gallery
 
+import android.content.res.Configuration
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
@@ -34,6 +35,8 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.ImageNotSupported
+import androidx.compose.material.icons.outlined.Photo
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Upload
@@ -55,6 +58,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
@@ -87,6 +91,7 @@ import com.yinsu.app.ui.detail.hasMediaLocation
 import com.yinsu.app.ui.detail.readGroupLocation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -94,6 +99,7 @@ import kotlinx.coroutines.launch
 fun GalleryScreen(
     onOpenMedia: (List<MediaItem>, Int) -> Unit,
     onSearch: () -> Unit = {},
+    onDeviceScenes: () -> Unit = {},
     sideNav: Boolean = false,
     onSelectModeChange: (Boolean) -> Unit = {},
     viewerTransition: GalleryViewerTransition? = null,
@@ -103,6 +109,7 @@ fun GalleryScreen(
     val ui by vm.ui.collectAsStateWithLifecycle()
     val conn by vm.conn.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val gridState = rememberLazyGridState()
     val snackbar = remember { SnackbarHostState() }
 
@@ -112,12 +119,15 @@ fun GalleryScreen(
 
     val items = when (ui.source) {
         GallerySource.Local -> ui.localItems
-        GallerySource.Cloud -> ui.cloudItems
+        GallerySource.Cloud -> ui.cloud.items
     }
     val isLocal = ui.source == GallerySource.Local
-    val loading = if (isLocal) ui.loadingLocal else ui.loading
-    val error = if (isLocal) ui.localError else ui.error
     val connected = conn.phase == ConnectionPhase.Connected
+    val offline = !isLocal && (ui.cloud.firstError?.offline == true ||
+        (ui.cloud.firstError == null && conn.phase == ConnectionPhase.Disconnected))
+    val error = if (isLocal) ui.localError else ui.cloud.firstError?.message
+    val loading = if (isLocal) ui.loadingLocal else ui.cloud.loading == CloudGalleryLoad.First ||
+        (ui.cloud.endpoint == null && error == null && !offline)
     LaunchedEffect(ui.selectMode) { onSelectModeChange(ui.selectMode) }
     DisposableEffect(Unit) { onDispose { onSelectModeChange(false) } }
 
@@ -138,6 +148,13 @@ fun GalleryScreen(
         }
     }
 
+    // A local-only hotspot can reconnect while the app is in the background.
+    LaunchedEffect(isLocal, lifecycleOwner) {
+        if (!isLocal) lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.onCloudVisible()
+        }
+    }
+
     // 选择模式的操作提示与系统批量删除确认框。
     val selectMessage by vm.selectEvents.collectAsStateWithLifecycle(initialValue = "")
     LaunchedEffect(selectMessage) {
@@ -151,20 +168,6 @@ fun GalleryScreen(
         pendingDeleteRequest?.let { request ->
             deleteSelectLauncher.launch(IntentSenderRequest.Builder(request).build())
         }
-    }
-
-    // 云端加载更多
-    val shouldLoadMore by remember(items.size) {
-        derivedStateOf {
-            ui.source == GallerySource.Cloud && items.isNotEmpty() &&
-                gridState.layoutInfo.let { layout ->
-                    val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
-                    layout.totalItemsCount > 0 && last >= layout.totalItemsCount - 6
-                }
-        }
-    }
-    LaunchedEffect(shouldLoadMore, items.size) {
-        if (shouldLoadMore) vm.loadMoreCloud()
     }
 
     // 下滑把顶部栏收起，上滑显示；回到列表顶部一定显示，选择模式下不隐藏。
@@ -192,7 +195,7 @@ fun GalleryScreen(
         uploadUi.message?.let {
             snackbar.showSnackbar(it)
             uploadVm.clearMessage()
-            vm.refresh()
+            vm.refreshAfterMutation()
         }
     }
 
@@ -223,16 +226,16 @@ fun GalleryScreen(
             .background(cs.background),
     ) {
         when {
-            ui.source == GallerySource.Cloud && !connected && ui.cloudItems.isEmpty() -> Box(
+            offline && !loading && items.isEmpty() -> Box(
                 Modifier
                     .fillMaxSize()
                     .padding(top = gridTopPadding, bottom = gridBottomPadding),
             ) {
                 EmptyState(
                     title = "还没有连接到设备",
-                    hint = "请确认手机已连接 WiFi「GreatProduct」\n或点右上角刷新",
+                    hint = "请确认手机已连接 WiFi「GreatProduct」，再点重新连接",
                     actionLabel = "重新连接",
-                    onAction = { vm.loadCloud() },
+                    onAction = vm::reconnectCloud,
                     icon = {
                         Box(
                             Modifier
@@ -332,7 +335,7 @@ fun GalleryScreen(
                     val tiers = remember(yearGroups, viewportWidthPx, usableHeightPx) {
                         computeZoomTiers(yearGroups, viewportWidthPx, usableHeightPx, density)
                     }
-                    val safeTierIndex = ui.zoomTier.coerceIn(0, tiers.lastIndex)
+                    val safeTierIndex = ui.zoom.indexFor(landscape, tiers)
                     val columns = tiers[safeTierIndex]
                     val granularity = granularityForColumns(columns)
                     val groups = remember(items, granularity, yearGroups) {
@@ -374,6 +377,19 @@ fun GalleryScreen(
                                 addAll(list)
                             }
                         }
+                    }
+                    val gridContentCount = if (dense) denseRows.size else gridItems.size
+                    val canAutoAppend = !isLocal && connected && ui.cloud.canAutoAppend
+                    LaunchedEffect(canAutoAppend, ui.cloud.nextOffset, gridContentCount, dense) {
+                        if (!canAutoAppend) return@LaunchedEffect
+                        snapshotFlow {
+                            val layout = gridState.layoutInfo
+                            val last = layout.visibleItemsInfo.maxOfOrNull { it.index } ?: -1
+                            val threshold = if (dense) 2 else 6
+                            layout.totalItemsCount == gridContentCount && last >= 0 &&
+                                last >= gridContentCount - threshold
+                        }.first { it }
+                        vm.loadMoreCloud()
                     }
                     val liveBadges = remember(items) { mutableStateMapOf<String, Boolean>() }
                     if (isLocal && columns < 8) {
@@ -492,13 +508,13 @@ fun GalleryScreen(
                                             pendingAnchorPath = anchorPathAt(py)
                                         }
                                         visualScale = 1f
-                                        vm.setZoomTier(nextTier)
+                                        vm.setZoomTier(landscape, nextTier)
                                     } else if (rawPinch >= 1.25f && safeTierIndex > 0) {
                                         // 每次张开只退一档
                                         committedThisGesture = true
                                         pendingAnchorPath = anchorPathAt(py)
                                         visualScale = 1f
-                                        vm.setZoomTier(safeTierIndex - 1)
+                                        vm.setZoomTier(landscape, safeTierIndex - 1)
                                     } else {
                                         visualScale = (1f + (rawPinch - 1f) * 0.20f).coerceIn(0.90f, 1.10f)
                                     }
@@ -596,12 +612,11 @@ fun GalleryScreen(
                                             row.forEach { item ->
                                                 val selected = item.path in ui.selected
                                                 Box(Modifier.weight(1f).aspectRatio(1f).viewerThumbnail(item.path, viewerTransition)) {
-                                                    AsyncImage(
+                                                    GalleryThumbnail(
+                                                        item = item,
                                                         model = thumbModelFor(item, columns, vm::cloudThumbUrl),
-                                                        contentDescription = item.name,
-                                                        contentScale = ContentScale.Crop,
+                                                        iconSize = 14.dp,
                                                         modifier = Modifier.fillMaxSize()
-                                                            .background(cs.surfaceContainerHigh)
                                                             .clickable(interactionSource = null, indication = null) {
                                                                 if (ui.selectMode) vm.toggleSelect(item.path)
                                                                 else onOpenMedia(items, items.indexOf(item))
@@ -639,15 +654,17 @@ fun GalleryScreen(
                                     )
                                 }
                             }
-                            if (ui.loadingMore) {
-                                item(span = { GridItemSpan(columns) }) {
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .padding(16.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                            if (!isLocal) {
+                                val footerFailure = ui.cloud.firstError ?: ui.cloud.appendError ?:
+                                    CloudGalleryFailure.Offline.takeIf { conn.phase == ConnectionPhase.Disconnected }
+                                if (ui.cloud.loading != null || footerFailure != null) {
+                                    item(key = "cloud_gallery_footer", span = { GridItemSpan(columns) }) {
+                                        CloudGalleryFooter(
+                                            loading = ui.cloud.loading != null,
+                                            failure = footerFailure,
+                                            append = ui.cloud.appendError != null,
+                                            onRetry = if (ui.cloud.appendError != null) vm::retryMoreCloud else vm::refresh,
+                                        )
                                     }
                                 }
                             }
@@ -743,6 +760,12 @@ fun GalleryScreen(
                         Spacer(Modifier.width(10.dp))
                     }
                     if (ui.source == GallerySource.Cloud) {
+                        GlassCircleButton(
+                            icon = Icons.Outlined.Search,
+                            contentDescription = "设备分类相册",
+                            onClick = onDeviceScenes,
+                        )
+                        Spacer(Modifier.width(8.dp))
                         com.yinsu.app.ui.upload.UploadLauncher(
                             vm = uploadVm,
                             onFilesPicked = { },
@@ -898,7 +921,7 @@ private fun GlassCircleButton(
 private fun thumbModelFor(
     item: MediaItem,
     columns: Int,
-    cloudThumbUrl: (String, Int) -> String,
+    cloudThumbUrl: (MediaItem, Int) -> String,
 ): Any {
     if (item.path.startsWith("content://")) {
         // Keep the existing 3/5-column cache key and use smaller thumbnails in dense views.
@@ -906,7 +929,57 @@ private fun thumbModelFor(
         return LocalThumb(item.path, item.isVideo, size, gridRequest = true)
     }
     val cloudSize = if (columns >= 8) 160 else 400
-    return cloudThumbUrl(item.path, cloudSize)
+    return cloudThumbUrl(item, cloudSize)
+}
+
+@Composable
+private fun CloudGalleryFooter(loading: Boolean, failure: CloudGalleryFailure?, append: Boolean, onRetry: () -> Unit) {
+    Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) {
+        if (loading) {
+            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        } else if (failure != null) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = when {
+                        failure.offline -> "设备未连接"
+                        append -> "加载更多失败"
+                        else -> "刷新失败"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(failure.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = onRetry) { Text(if (failure.offline) "重新连接" else "重试") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryThumbnail(item: MediaItem, model: Any, iconSize: Dp, modifier: Modifier = Modifier) {
+    val cloud = !item.path.startsWith("content://")
+    val cs = MaterialTheme.colorScheme
+    var loaded by remember(model) { mutableStateOf(false) }
+    var failed by remember(model) { mutableStateOf(false) }
+    Box(modifier.background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+        if (cloud && !loaded) {
+            Icon(
+                if (failed) Icons.Outlined.ImageNotSupported else Icons.Outlined.Photo,
+                contentDescription = if (failed) "缩略图不可用" else null,
+                tint = cs.onSurfaceVariant,
+                modifier = Modifier.size(iconSize),
+            )
+        }
+        AsyncImage(
+            model = model,
+            contentDescription = item.name,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.matchParentSize(),
+            onLoading = { if (cloud) { loaded = false; failed = false } },
+            onSuccess = { if (cloud) loaded = true },
+            onError = { if (cloud) { loaded = false; failed = true } },
+        )
+    }
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -961,12 +1034,7 @@ private fun MediaCell(
             .background(cs.surfaceContainerHigh)
             .then(clickModifier),
     ) {
-        AsyncImage(
-            model = model,
-            contentDescription = item.name,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-        )
+        GalleryThumbnail(item, model, iconSize = 24.dp, modifier = Modifier.fillMaxSize())
         if (item.isVideo && showBadge) {
             val durText = item.durationSec?.let { formatDuration(it) }.orEmpty()
             if (durText.isNotEmpty()) {

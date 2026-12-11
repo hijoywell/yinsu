@@ -10,6 +10,7 @@ data class MediaItem(
     val height: Int? = null,
     val durationSec: Double? = null,
     val bucket: String? = null,
+    val galleryThumbnail: CloudGalleryThumbnail? = null,
 ) {
     val isVideo: Boolean get() = type.equals("video", true) || hasVideoExtension(name)
 
@@ -23,6 +24,11 @@ data class MediaItem(
             return ext in VIDEO_EXTS
         }
     }
+}
+
+/** The endpoint that supplied the list owns its thumbnails; a failed tile never changes it. */
+data class CloudGalleryThumbnail(val url: String, val legacy: Boolean) {
+    fun forSize(size: Int): String = if (legacy) "$url&size=$size" else url
 }
 
 data class FileEntry(

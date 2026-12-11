@@ -24,31 +24,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -285,8 +273,7 @@ internal fun PhotoSearchScreen(
                         )
                     }
                     if (results.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("没有找到匹配的照片") }
-                    else LazyVerticalGrid(GridCells.Fixed(4), contentPadding = PaddingValues(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    else SearchPhotoGrid {
                         items(results, key = { it.path }) { photo ->
                             SearchThumbnail(photo, Modifier.aspectRatio(1f).viewerThumbnail(photo.path, transition).clickable {
                                 keyboard?.hide()
@@ -310,52 +297,14 @@ internal fun PhotoSearchScreen(
                 }
             }
         }
-        val layoutDirection = LocalLayoutDirection.current
-        Row(
-            Modifier.fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            val fieldShape = RoundedCornerShape(28.dp)
-            val startPadding = if (layoutDirection == LayoutDirection.Rtl) WindowInsets.safeDrawing.only(WindowInsetsSides.End) else WindowInsets.safeDrawing.only(WindowInsetsSides.Start)
-            BasicTextField(
-                value = query,
-                onValueChange = { query = it; album = null; overview = null },
-                modifier = Modifier.weight(1f).height(52.dp)
-                    .shadow(8.dp, fieldShape)
-                    .clip(fieldShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .windowInsetsPadding(startPadding)
-                    .padding(horizontal = 14.dp),
-                enabled = granted,
-                singleLine = true,
-                textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface),
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
-                decorationBox = { inner ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Search, null, tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Box(Modifier.weight(1f)) {
-                            if (query.isEmpty()) Text("搜索时间、地点、分类…",
-                                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            inner()
-                        }
-                    }
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
-            )
-            val cancelShape = RoundedCornerShape(26.dp)
-            TextButton(
-                onClick = { keyboard?.hide(); onClose() },
-                enabled = granted,
-                modifier = Modifier.shadow(8.dp, cancelShape).background(MaterialTheme.colorScheme.background, cancelShape),
-            ) {
-                Text("取消", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
-            }
-        }
+        PhotoSearchBar(
+            query = query,
+            placeholder = "搜索时间、地点、分类…",
+            onQueryChange = { query = it; album = null; overview = null },
+            onSearch = { keyboard?.hide() },
+            onClose = { keyboard?.hide(); onClose() },
+            enabled = granted,
+        )
     }
 }
 
@@ -369,28 +318,13 @@ private fun SearchHome(
     onSelect: (String) -> Unit,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
-        Text("搜索", Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), style = MaterialTheme.typography.headlineSmall)
+        SearchHomeTitle()
         home.forEach { section ->
             val count = section.entries.count { it.id != UNCLUSTERED_FACES }
-            SectionHeader(section.title, "$count ${section.unit}") { onAll(section) }
+            SearchSectionHeader(section.title, "$count ${section.unit}") { onAll(section) }
             EntryStrip(section, photos, onSelect)
         }
         Spacer(Modifier.height(8.dp))
-    }
-}
-
-@Composable
-private fun SectionHeader(title: String, count: String, onAll: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(title, style = MaterialTheme.typography.titleMedium)
-        Text(count, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.weight(1f))
-        TextButton(onClick = onAll, contentPadding = PaddingValues(horizontal = 10.dp)) {
-            Text("全部 ›", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-        }
     }
 }
 
@@ -428,17 +362,8 @@ private fun PersonCell(entry: PhotoTimeAlbum, photos: Map<String, MediaItem>, mo
 @Composable
 private fun EntryCard(entry: PhotoTimeAlbum, photos: Map<String, MediaItem>, modifier: Modifier, onSelect: (String) -> Unit) {
     val photo = entry.paths.firstOrNull()?.let(photos::get)
-    Box(modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).clickable { onSelect(entry.id) }) {
-        if (photo != null) SearchThumbnail(photo, Modifier.fillMaxSize())
-        Box(
-            Modifier.fillMaxWidth().height(52.dp).align(Alignment.BottomCenter)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.5f)))),
-        )
-        Row(Modifier.fillMaxWidth().align(Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.Bottom) {
-            Text(entry.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelLarge, color = Color.White)
-            Text(" ${entry.paths.size}", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.9f))
-        }
+    SearchCoverCard(entry.title, entry.paths.size, modifier, onClick = { onSelect(entry.id) }) { cover ->
+        if (photo != null) SearchThumbnail(photo, cover)
     }
 }
 

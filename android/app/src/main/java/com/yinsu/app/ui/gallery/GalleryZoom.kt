@@ -20,6 +20,23 @@ import kotlin.math.ceil
 
 enum class GroupGranularity { Day, Month, Year }
 
+internal fun defaultPhotoGridColumns(landscape: Boolean): Int = if (landscape) 5 else 3
+
+internal data class GalleryZoomSelection(
+    val portraitTier: Int? = null,
+    val landscapeTier: Int? = null,
+) {
+    fun indexFor(landscape: Boolean, tiers: List<Int>): Int {
+        val override = if (landscape) landscapeTier else portraitTier
+        val default = tiers.indexOf(defaultPhotoGridColumns(landscape)).coerceAtLeast(0)
+        return (override ?: default).coerceIn(0, tiers.lastIndex)
+    }
+
+    fun withTier(landscape: Boolean, tier: Int): GalleryZoomSelection =
+        if (landscape) copy(landscapeTier = tier.coerceAtLeast(0))
+        else copy(portraitTier = tier.coerceAtLeast(0))
+}
+
 fun granularityForColumns(columns: Int): GroupGranularity = when {
     columns <= 5 -> GroupGranularity.Day
     columns <= 7 -> GroupGranularity.Month

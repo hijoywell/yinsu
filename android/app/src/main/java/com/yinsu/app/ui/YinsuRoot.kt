@@ -27,11 +27,13 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.yinsu.app.ui.components.FloatingNavBar
 import com.yinsu.app.ui.components.NavItem
+import com.yinsu.app.ui.components.rememberNavigationGlass
 import com.yinsu.app.ui.files.FilesScreen
 import com.yinsu.app.ui.gallery.GalleryScreen
 import com.yinsu.app.ui.onboarding.OnboardingScreen
 import com.yinsu.app.ui.recordings.RecordingsScreen
 import com.yinsu.app.ui.settings.SettingsScreen
+import com.yinsu.app.ui.search.DeviceSceneScreen
 import com.yinsu.app.ui.search.PhotoSearchScreen
 import com.yinsu.app.ui.search.PhotoSearchViewModel
 import kotlinx.coroutines.delay
@@ -39,6 +41,7 @@ import kotlinx.coroutines.delay
 private const val ROUTE_ONBOARDING = "onboarding"
 private const val ROUTE_GALLERY = "gallery"
 private const val ROUTE_SEARCH = "photo_search"
+private const val ROUTE_DEVICE_SCENES = "device_scenes"
 private const val ROUTE_FILES = "files"
 private const val ROUTE_RECORDINGS = "recordings"
 private const val ROUTE_SETTINGS = "settings"
@@ -80,6 +83,8 @@ fun YinsuRoot() {
     }
 
     val sideNav = showNavBar && LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val bottomNav = showNavBar && !sideNav && !gallerySelecting
+    val glass = rememberNavigationGlass(enabled = bottomNav && viewerIndex == null)
     val sideNavWidth = 72.dp
     fun selectTab(index: Int) {
         val target = when (index) {
@@ -103,12 +108,12 @@ fun YinsuRoot() {
                 else Modifier,
             containerColor = androidx.compose.material3.MaterialTheme.colorScheme.background,
             bottomBar = {
-                if (showNavBar && !sideNav && !gallerySelecting) {
-                    FloatingNavBar(navItems, selectedIndex, ::selectTab)
+                if (bottomNav) {
+                    FloatingNavBar(navItems, selectedIndex, ::selectTab, backdrop = glass?.effect ?: Modifier)
                 }
             },
         ) { _ ->
-            Row(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxSize().then(glass?.source ?: Modifier)) {
                 if (sideNav) {
                     // Keep the grid's bounds stable while the active long-press becomes a drag.
                     if (gallerySelecting) Spacer(Modifier.width(sideNavWidth))
@@ -151,6 +156,7 @@ fun YinsuRoot() {
                                 }
                             },
                             onSearch = { nav.navigate(ROUTE_SEARCH) { launchSingleTop = true } },
+                            onDeviceScenes = { nav.navigate(ROUTE_DEVICE_SCENES) { launchSingleTop = true } },
                             sideNav = sideNav,
                             onSelectModeChange = { gallerySelecting = it },
                             viewerTransition = viewerTransition,
@@ -170,8 +176,11 @@ fun YinsuRoot() {
                             transition = viewerTransition,
                         )
                     }
+                    composable(ROUTE_DEVICE_SCENES) {
+                        DeviceSceneScreen(onClose = { nav.popBackStack() })
+                    }
                     composable(ROUTE_FILES) {
-                        FilesScreen()
+                        FilesScreen(sideNav = sideNav)
                     }
                     composable(ROUTE_RECORDINGS) {
                         RecordingsScreen()

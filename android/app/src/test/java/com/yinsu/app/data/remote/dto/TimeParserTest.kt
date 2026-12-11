@@ -35,6 +35,46 @@ class TimeParserTest {
         assertEquals(1_500_000_000L, TimeParser.toEpochSeconds(elem("1500000000.123")))
     }
 
+    @Test
+    fun `non finite numeric strings return null`() {
+        for (raw in listOf("NaN", "Infinity", "-Infinity", "+Infinity")) {
+            assertNull(raw, TimeParser.toEpochSeconds(elem("\"$raw\"")))
+        }
+    }
+
+    @Test
+    fun `overflowing numbers do not saturate to dates`() {
+        for (raw in listOf("1e300", "-1e300", "9223372036854775808", "-9223372036854775809")) {
+            assertNull(raw, TimeParser.toEpochSeconds(elem(raw)))
+            assertNull(raw, TimeParser.toEpochSeconds(elem("\"$raw\"")))
+        }
+    }
+
+    @Test
+    fun `signed unix seconds and milliseconds use the same threshold`() {
+        for (sign in listOf(-1L, 1L)) {
+            for (value in listOf(1_500_000_000L, 1_500_000_000_000L)) {
+                assertEquals(sign * 1_500_000_000L, TimeParser.toEpochSeconds(elem("${sign * value}")))
+                assertEquals(sign * 1_500_000_000L, TimeParser.toEpochSeconds(elem("\"${sign * value}\"")))
+            }
+            assertEquals(sign * 100_000_000_000L, TimeParser.toEpochSeconds(elem("${sign * 100_000_000_000L}")))
+            assertEquals(sign * 100_000_000L, TimeParser.toEpochSeconds(elem("${sign * 100_000_000_001L}")))
+        }
+    }
+
+    @Test
+    fun `negative fractional seconds retain existing truncation`() {
+        assertEquals(-1_500_000_000L, TimeParser.toEpochSeconds(elem("-1500000000.123")))
+    }
+
+    @Test
+    fun `zero is valid but non timestamp JSON values are not`() {
+        assertEquals(0L, TimeParser.toEpochSeconds(elem("0")))
+        for (raw in listOf("true", "false", "[]", "{}", "null")) {
+            assertNull(raw, TimeParser.toEpochSeconds(elem(raw)))
+        }
+    }
+
     // ---------- 字符串形式的 ISO 时间（本次修复重点） ----------
 
     @Test

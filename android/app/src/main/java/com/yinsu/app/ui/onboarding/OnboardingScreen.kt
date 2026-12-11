@@ -54,9 +54,8 @@ class OnboardingViewModel @Inject constructor(
     val ui: StateFlow<OnboardingUiState> = _ui.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            connection.startProbe(2_000)
-        }
+        // The app-scoped probe must keep running after successful pairing.
+        connection.startProbe(2_000)
         // 一旦探活成功，自动拉 connect_info 填 PIN
         viewModelScope.launch {
             connection.state.collect { st ->
@@ -130,11 +129,6 @@ class OnboardingViewModel @Inject constructor(
                     )
                 }
         }
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        connection.stopProbe()
     }
 }
 

@@ -48,13 +48,36 @@ class ApiClient @Inject constructor() {
     @Volatile
     private var token: String = ""
 
+    @Synchronized
     fun updateSession(baseUrl: String, token: String) {
         this.baseUrl = baseUrl.trimEnd('/')
         this.token = token
     }
 
+    @Synchronized
     fun clearToken() {
         token = ""
+    }
+
+    @Synchronized
+    internal fun sceneSession(expectedBaseUrl: String): DeviceSceneSession? {
+        if (expectedBaseUrl.trimEnd('/') != baseUrl || token.isBlank()) return null
+        return baseUrl.toHttpUrlOrNull()?.let { DeviceSceneSession(it, token) }
+    }
+
+    @Synchronized
+    internal fun gallerySession(expectedBaseUrl: String): CloudGallerySession? {
+        if (expectedBaseUrl.trimEnd('/') != baseUrl || token.isBlank()) return null
+        return baseUrl.toHttpUrlOrNull()?.let { CloudGallerySession(it, token) }
+    }
+
+    @Synchronized
+    internal fun galleryThumbnailAuthorization(url: okhttp3.HttpUrl): String? {
+        if (token.isBlank()) return null
+        val base = baseUrl.toHttpUrlOrNull() ?: return null
+        return if (url.scheme == base.scheme && url.host == base.host && url.port == CLOUD_GALLERY_PORT) {
+            "Bearer $token"
+        } else null
     }
 
     fun hasToken(): Boolean = token.isNotEmpty()
@@ -129,6 +152,32 @@ class ApiClient @Inject constructor() {
         val req = Request.Builder().url(u).post(formBody)
             .let { if (withAuth) it.auth() else it }.build()
         return execute(req, withAuth)
+    }
+
+    /** 上传等长耗时请求，使用 5 分钟读写超时的 transfer client。 */
+    fun postFormTransfer(
+        path: String,
+        query: Map<String, String>,
+        formBody: RequestBody,
+        withAuth: Boolean = true,
+    ): String {
+        val u = url(path).toHttpUrlOrNull()?.let { b ->
+            var builder = b.newBuilder()
+            query.forEach { (k, v) -> builder = builder.addQueryParameter(k, v) }
+            builder.build()
+        } ?: throw IOException("bad url: $path")
+        val req = Request.Builder().url(u).post(formBody)
+            .let { if (withAuth) it.auth() else it }.build()
+        transferClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (withAuth && (resp.code == 401 || resp.code == 403)) {
+                throw ApiAuthException("认证失效，请重新配对")
+            }
+            if (!resp.isSuccessful) {
+                throw ApiException(resp.code, parseError(body) ?: "HTTP ${resp.code}")
+            }
+            return body
+        }
     }
 
     fun deleteRaw(path: String, query: Map<String, String>): String {

@@ -14,8 +14,13 @@ import coil3.video.VideoFrameDecoder
 import com.yinsu.app.data.local.LocalThumbFetcher
 import com.yinsu.app.data.local.LocalThumbKeyer
 import com.yinsu.app.data.remote.ApiClient
+import com.yinsu.app.data.remote.CLOUD_GALLERY_PORT
+import com.yinsu.app.data.remote.CLOUD_GALLERY_THUMB_PATH
 import dagger.hilt.android.HiltAndroidApp
+import okhttp3.Call
 import okhttp3.OkHttpClient
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 import okio.Path.Companion.toOkioPath
 import javax.inject.Inject
 
@@ -39,9 +44,30 @@ class YinsuApp : Application(), SingletonImageLoader.Factory {
             }
             .build()
 
+        // Keep original photos, video, local images, and device scenes on the existing loader path.
+        val galleryThumbClient = OkHttpClient.Builder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val auth = apiClient.galleryThumbnailAuthorization(request.url)
+                    ?: throw IOException("No paired session for gallery thumbnail")
+                chain.proceed(request.newBuilder().header("Authorization", auth).build())
+            }
+            .build()
+        val imageCalls = Call.Factory { request ->
+            if (request.url.port == CLOUD_GALLERY_PORT && request.url.encodedPath == CLOUD_GALLERY_THUMB_PATH) {
+                galleryThumbClient.newCall(request)
+            } else {
+                coilOkHttp.newCall(request)
+            }
+        }
         return ImageLoader.Builder(context)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { coilOkHttp }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { imageCalls }))
                 add(LocalThumbKeyer())
                 add(LocalThumbFetcher.Factory(this@YinsuApp))
                 add(VideoFrameDecoder.Factory())

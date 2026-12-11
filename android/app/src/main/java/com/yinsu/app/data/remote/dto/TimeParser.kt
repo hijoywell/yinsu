@@ -47,9 +47,13 @@ object TimeParser {
     /**
      * 数值归一化到秒。毫秒值会降到秒，避免时间戳跑到公元 49xxx 年导致排序错乱。
      */
-    private fun normalizeNumeric(value: Double): Long {
+    private fun normalizeNumeric(value: Double): Long? {
+        // Double.toLong() silently maps NaN to zero and saturates overflow.
+        if (!value.isFinite() || value <= Long.MIN_VALUE.toDouble() || value >= Long.MAX_VALUE.toDouble()) {
+            return null
+        }
         val long = value.toLong()
-        return if (long > MILLIS_THRESHOLD) long / 1000 else long
+        return if (long > MILLIS_THRESHOLD || long < -MILLIS_THRESHOLD) long / 1000 else long
     }
 
     private fun parseIso(text: String): Long? {

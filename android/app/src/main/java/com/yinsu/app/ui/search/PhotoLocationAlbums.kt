@@ -4,6 +4,8 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.os.Build
+import com.yinsu.app.data.local.OfflinePlaceNames
+import com.yinsu.app.data.local.PlaceAnchor
 import com.yinsu.app.data.local.chineseAdministrativeCity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -17,11 +19,23 @@ private val cityCache = HashMap<Pair<Double, Double>, String>()
 internal fun normalizeCityName(raw: String?, lat: Double? = null, lon: Double? = null): String? =
     raw?.trim()?.takeIf { it.isNotEmpty() }
 
-/** Reverse-geocode the GPS from the photo. A failed lookup stays unknown instead of guessing. */
-internal suspend fun cityFor(context: Context, lat: Double, lon: Double): String? {
+/**
+ * Name the place a photo was taken in.
+ *
+ * The bundled table answers first: it is instant, deterministic and works while the phone sits on
+ * the device hotspot (the system geocoder is a Play Services call and has no internet there).
+ * Only when nothing is close enough do we fall back to the network geocoder.
+ */
+internal suspend fun cityFor(
+    context: Context,
+    lat: Double,
+    lon: Double,
+    offline: OfflinePlaceNames? = null,
+): String? {
     val key = lat to lon
     synchronized(cityCache) { cityCache[key]?.let { return it } }
-    val resolved = geocodeCity(context, lat, lon)?.let(::normalizeCityName) ?: return null
+    val bundled = offline?.nearest(lat, lon)?.let(::normalizeCityName)
+    val resolved = bundled ?: geocodeCity(context, lat, lon)?.let(::normalizeCityName) ?: return null
     synchronized(cityCache) {
         if (cityCache.size > 400) cityCache.clear()
         cityCache[key] = resolved
@@ -60,6 +74,33 @@ private suspend fun geocodeCity(context: Context, lat: Double, lon: Double): Str
         place.subAdminArea,
         place.subLocality,
     ) ?: place.featureName?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * The city of the nearest anchor the phone already resolved, or null when nothing is close
+ * enough. Device place cells are 0.1° wide, so [maxDegrees] keeps the match inside the cell's
+ * neighbourhood instead of naming a city a hundred kilometres away.
+ */
+internal fun nearestPlaceName(
+    anchors: List<PlaceAnchor>,
+    lat: Double,
+    lon: Double,
+    maxDegrees: Double = 0.15,
+): String? {
+    if (anchors.isEmpty()) return null
+    val cosLat = kotlin.math.cos(Math.toRadians(lat))
+    var best: String? = null
+    var bestDistance = maxDegrees
+    for (anchor in anchors) {
+        val dy = anchor.lat - lat
+        val dx = (anchor.lon - lon) * cosLat
+        val distance = kotlin.math.sqrt(dx * dx + dy * dy)
+        if (distance <= bestDistance) {
+            bestDistance = distance
+            best = anchor.city
+        }
+    }
+    return best
 }
 
 /** Same city extraction used by photo details and search location albums. */

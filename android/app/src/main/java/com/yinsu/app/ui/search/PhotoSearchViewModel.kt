@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.yinsu.app.BuildConfig
 import com.yinsu.app.data.local.LocalPhotoSearchIndex
+import com.yinsu.app.data.local.OfflinePlaceNames
 import com.yinsu.app.data.local.ScanWrite
 import com.yinsu.app.domain.model.MediaItem
 import com.yinsu.app.domain.repository.MediaRepository
@@ -106,6 +107,7 @@ internal class PhotoSearchViewModel @Inject constructor(
     private val media: MediaRepository,
     private val index: LocalPhotoSearchIndex,
     private val tagger: PhotoContentTagger,
+    private val offlinePlaces: OfflinePlaceNames,
 ) : ViewModel() {
     private val _state = MutableStateFlow(PhotoSearchState())
     val state = _state.asStateFlow()
@@ -458,7 +460,16 @@ internal class PhotoSearchViewModel @Inject constructor(
                     val savedTags = saved.tag.split(',').mapNotNull { name ->
                         PhotoTag.entries.firstOrNull { it.name == name.trim() }
                     }.toSet()
-                    val normalizedCity = normalizeCityName(saved.city, saved.lat, saved.lon)
+                    // The bundled table is authoritative and needs no network: it also repairs
+                    // rows the old network geocoder gave up on (and any name it had mangled into
+                    // a village), so one city never splits into several albums.
+                    val bundledCity = if (saved.lat != null && saved.lon != null) {
+                        normalizeCityName(offlinePlaces.nearest(saved.lat, saved.lon))
+                    } else null
+                    val normalizedCity = bundledCity ?: normalizeCityName(saved.city, saved.lat, saved.lon)
+                    if (bundledCity != null && bundledCity != saved.city) {
+                        index.saveCity(photo.path, bundledCity, saved.lat, saved.lon)
+                    }
                     val visibleTags = if (saved.needsTagReview) savedTags - REVIEWED_TAGS else savedTags
                     if (complete && saved.needsTagReview) tagReview += photo to visibleTags
                     apply(photo.path, normalizedCity, visibleTags)
@@ -503,7 +514,9 @@ internal class PhotoSearchViewModel @Inject constructor(
                         index.markNoGeo(photo.path, GEO_FAIL_LIMIT)
                         continue
                     }
-                    val city = withContext(Dispatchers.IO) { cityFor(appContext, coords.first, coords.second) }
+                    val city = withContext(Dispatchers.IO) {
+                        cityFor(appContext, coords.first, coords.second, offlinePlaces)
+                    }
                     if (city != null) {
                         index.saveCity(photo.path, city, coords.first, coords.second)
                         places.getOrPut(city) { linkedSetOf() }.add(photo.path)
@@ -590,9 +603,13 @@ internal class PhotoSearchViewModel @Inject constructor(
                     } ?: continue
 
                     val saved = stored[photo.path]
-                    val city = saved?.city
                     val lat = analysis.gps?.first ?: saved?.lat
                     val lon = analysis.gps?.second ?: saved?.lon
+                    // The bundled table answers without network, so a fresh photo is named right
+                    // here instead of waiting for a geocoding round trip that fails offline.
+                    val city = saved?.city ?: if (lat != null && lon != null) {
+                        offlinePlaces.nearest(lat, lon)
+                    } else null
                     batch += ScanWrite(
                         photo.path, city, analysis.tags.joinToString(",") { it.name }, lat, lon, analysis.faces,
                     )

@@ -39,7 +39,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
-import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import com.yinsu.app.data.remote.ApiAuthException
 import com.yinsu.app.data.remote.ApiException
@@ -48,14 +47,26 @@ import com.yinsu.app.data.remote.DeviceSceneSession
 import com.yinsu.app.data.remote.DeviceScenesApi
 import com.yinsu.app.data.remote.DeviceSearchAlbum
 import com.yinsu.app.data.remote.DeviceSearchSnapshot
+import com.yinsu.app.data.local.LocalPhotoSearchIndex
+import com.yinsu.app.data.local.OfflinePlaceNames
+import com.yinsu.app.data.local.PlaceAnchor
 import com.yinsu.app.data.remote.isDevicePhotoPath
+import com.yinsu.app.domain.model.CloudGalleryThumbnail
 import com.yinsu.app.domain.model.ConnectionPhase
+import com.yinsu.app.domain.model.MediaItem
 import com.yinsu.app.domain.repository.ConnectionRepository
+import com.yinsu.app.ui.gallery.GalleryViewerTransition
+import com.yinsu.app.ui.gallery.viewerThumbnail
 import dagger.hilt.android.lifecycle.HiltViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.IOException
 import java.net.ConnectException
 import javax.inject.Inject
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl
@@ -64,15 +75,52 @@ import okhttp3.HttpUrl
 internal class DeviceSceneViewModel @Inject constructor(
     val api: DeviceScenesApi,
     connection: ConnectionRepository,
+    index: LocalPhotoSearchIndex,
+    private val offlinePlaces: OfflinePlaceNames,
 ) : ViewModel() {
     val connectionState = connection.state
+    val offlinePlaceNames: OfflinePlaceNames get() = offlinePlaces
+
+    // Cities the phone already resolved for its own photos: the offline way to name the board's
+    // coordinate-only place albums (the device hotspot has no internet for reverse geocoding).
+    private val _placeAnchors = MutableStateFlow(emptyList<PlaceAnchor>())
+    val placeAnchors: StateFlow<List<PlaceAnchor>> = _placeAnchors.asStateFlow()
+
+    init {
+        viewModelScope.launch { _placeAnchors.value = index.placeAnchors() }
+    }
 }
 
 private const val deviceSearchHint = "搜索人物、地点、时间、分类…"
 private const val metadataRefreshMillis = 1_500L
+private const val metadataPollLimit = 90
+private const val metadataPollMaxMillis = 10_000L
+
+/** One device-search album handed to the shared photo viewer. */
+internal data class DeviceViewerRequest(
+    val items: List<MediaItem>,
+    val index: Int,
+    val onDeleted: (String) -> Unit,
+)
+
+/**
+ * The viewer itself is hosted above the nav graph (same instance the gallery uses), so this page
+ * only reports what to show and hears back which photo is on screen and which pages arrived.
+ */
+internal data class DeviceViewerHost(
+    val open: Boolean = false,
+    val viewedPath: String? = null,
+    val transition: GalleryViewerTransition? = null,
+    val onOpen: (DeviceViewerRequest) -> Unit = {},
+    val onPhotosChanged: (List<MediaItem>) -> Unit = {},
+)
 
 @Composable
-internal fun DeviceSceneScreen(onClose: () -> Unit, vm: DeviceSceneViewModel = hiltViewModel()) {
+internal fun DeviceSceneScreen(
+    onClose: () -> Unit,
+    host: DeviceViewerHost = DeviceViewerHost(),
+    vm: DeviceSceneViewModel = hiltViewModel(),
+) {
     val connection by vm.connectionState.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
         .windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
@@ -81,10 +129,12 @@ internal fun DeviceSceneScreen(onClose: () -> Unit, vm: DeviceSceneViewModel = h
                 SearchHomeTitle()
                 SceneMessage("设备未连接，请连接设备后再试")
             }
-            PhotoSearchBar("", deviceSearchHint, {}, {}, onClose, enabled = false, cancelEnabled = true)
+            if (!host.open) PhotoSearchBar("", deviceSearchHint, {}, {}, onClose, enabled = false, cancelEnabled = true)
         } else {
             // Clear search results and cancel in-flight requests if the device changes or disconnects.
-            key(connection.baseUrl) { ConnectedDeviceSearch(vm.api, connection.baseUrl, onClose) }
+            key(connection.baseUrl) {
+                ConnectedDeviceSearch(vm.api, connection.baseUrl, onClose, host, vm.placeAnchors, vm.offlinePlaceNames)
+            }
         }
     }
 }
@@ -122,6 +172,32 @@ internal fun deviceSearchGroups(snapshot: DeviceSearchSnapshot): List<DeviceSear
     }
 }
 
+private val PLACE_TITLE = Regex("([北南])纬\\s*([0-9]+(?:\\.[0-9]+)?)°?\\s*([东西])经\\s*([0-9]+(?:\\.[0-9]+)?)°?")
+
+/**
+ * The board has no reverse geocoder, so it names a place album after the EXIF grid cell it covers
+ * ("约 北纬39.8° 东经98.2°", id "place:398:982"). Turn either form back into a lat/lon so the
+ * phone can resolve a real place name; anything else keeps the board's own title.
+ */
+internal fun devicePlaceCoordinates(album: DeviceSearchAlbum): Pair<Double, Double>? {
+    val fromTitle = PLACE_TITLE.find(album.title)
+    if (fromTitle != null) {
+        val lat = fromTitle.groupValues[2].toDoubleOrNull()
+        val lon = fromTitle.groupValues[4].toDoubleOrNull()
+        if (lat != null && lon != null) {
+            val latSign = if (fromTitle.groupValues[1] == "南") -1.0 else 1.0
+            val lonSign = if (fromTitle.groupValues[3] == "西") -1.0 else 1.0
+            if (lat in 0.0..90.0 && lon in 0.0..180.0) return (lat * latSign) to (lon * lonSign)
+        }
+    }
+    if (!album.id.startsWith("place:")) return null
+    val parts = album.id.removePrefix("place:").split(":")
+    if (parts.size != 2) return null
+    val lat = parts[0].toDoubleOrNull()?.div(10.0) ?: return null
+    val lon = parts[1].toDoubleOrNull()?.div(10.0) ?: return null
+    return if (lat in -90.0..90.0 && lon in -180.0..180.0) lat to lon else null
+}
+
 internal fun matchingDeviceAlbums(groups: List<DeviceSearchGroup>, query: String): List<DeviceSearchGroup> {
     val keyword = query.trim()
     if (keyword.isEmpty()) return groups
@@ -134,7 +210,14 @@ internal fun matchingDeviceAlbums(groups: List<DeviceSearchGroup>, query: String
 }
 
 @Composable
-private fun ColumnScope.ConnectedDeviceSearch(api: DeviceScenesApi, baseUrl: String, onClose: () -> Unit) {
+private fun ColumnScope.ConnectedDeviceSearch(
+    api: DeviceScenesApi,
+    baseUrl: String,
+    onClose: () -> Unit,
+    host: DeviceViewerHost,
+    placeAnchors: StateFlow<List<PlaceAnchor>>,
+    offlinePlaces: OfflinePlaceNames,
+) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     fun dismissKeyboard() { keyboard?.hide(); focus.clearFocus() }
@@ -143,7 +226,7 @@ private fun ColumnScope.ConnectedDeviceSearch(api: DeviceScenesApi, baseUrl: Str
     var query by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<String?>(null) }
     var overview by remember { mutableStateOf<DeviceSearchKind?>(null) }
-    var preview by remember { mutableStateOf<DevicePhoto?>(null) }
+    val viewerOpen = rememberUpdatedState(host.open)
     var reload by remember { mutableIntStateOf(0) }
     var failure by remember { mutableStateOf<String?>(null) }
     var snapshot by remember { mutableStateOf<DeviceSearchSnapshot?>(null) }
@@ -170,19 +253,70 @@ private fun ColumnScope.ConnectedDeviceSearch(api: DeviceScenesApi, baseUrl: Str
         // and leave them usable even if a background poll fails.
         var latest = initial.overview
         var attempts = 0
-        while (latest.metadataPending && attempts++ < 90) {
-            delay(metadataRefreshMillis)
+        var wait = metadataRefreshMillis
+        while (latest.metadataPending && attempts < metadataPollLimit) {
+            delay(wait)
+            // A preview has the hotspot to itself: a several-MB original plus periodic index
+            // polls is what makes a tap feel like a stall. Resume once the viewer closes.
+            val viewing by viewerOpen
+            if (viewing) continue
+            attempts++
             latest = try { api.search(paired) } catch (error: IOException) {
                 if (error is ApiAuthException || (error is ApiException && error.code == 404)) break
                 continue
             }
             snapshot = initial.copy(overview = latest)
+            wait = (wait * 3 / 2).coerceAtMost(metadataPollMaxMillis)
         }
+        Unit
     }
 
     val board = snapshot
     val paired = session
-    val groups = remember(board) { board?.let(::deviceSearchGroups).orEmpty() }
+    val context = LocalContext.current
+    // Place albums arrive as coordinates; resolve them to city names with the same geocoder the
+    // local search uses. Failures (no geocoder, offline) simply keep the coordinate title.
+    val anchors by placeAnchors.collectAsStateWithLifecycle()
+    val placeNames = remember { mutableStateMapOf<String, String>() }
+    LaunchedEffect(board, anchors) {
+        val places = board?.overview?.sections
+            ?.firstOrNull { it.kind == DeviceSearchKind.Places.wire }?.albums.orEmpty()
+        if (places.isEmpty()) return@LaunchedEffect
+        val geocodeRequests = Semaphore(3)
+        places.forEach { album ->
+            val coordinates = devicePlaceCoordinates(album) ?: return@forEach
+            // Cheapest first, all offline: the bundled city table, then the cities this phone
+            // already resolved. Only the leftovers are worth a (network) geocoding round trip.
+            val bundled = offlinePlaces.nearest(coordinates.first, coordinates.second)
+            if (bundled != null) {
+                placeNames[album.id] = bundled
+                return@forEach
+            }
+            val known = nearestPlaceName(anchors, coordinates.first, coordinates.second)
+            if (known != null) {
+                placeNames[album.id] = known
+                return@forEach
+            }
+            launch {
+                geocodeRequests.withPermit {
+                    if (placeNames.containsKey(album.id)) return@withPermit
+                    val city = cityFor(context, coordinates.first, coordinates.second)
+                    if (!city.isNullOrBlank()) placeNames[album.id] = city
+                }
+            }
+        }
+    }
+    val resolvedPlaceNames = placeNames.toMap()
+    val groups = remember(board, resolvedPlaceNames) {
+        board?.let(::deviceSearchGroups)?.map { group ->
+            if (group.kind != DeviceSearchKind.Places) group
+            else group.copy(albums = group.albums.map { album ->
+                val name = resolvedPlaceNames[album.id]
+                // Keep the coordinate text as an alias so it stays searchable.
+                if (name.isNullOrBlank()) album else album.copy(title = name, aliases = (album.aliases + album.title).distinct())
+            })
+        }.orEmpty()
+    }
     val matches = remember(groups, query) { matchingDeviceAlbums(groups, query) }
     val selectedGroup = selected?.let { id -> groups.firstOrNull { group -> group.albums.any { it.id == id } } }
     val selectedAlbum = selectedGroup?.albums?.firstOrNull { it.id == selected }
@@ -191,16 +325,14 @@ private fun ColumnScope.ConnectedDeviceSearch(api: DeviceScenesApi, baseUrl: Str
     fun back() {
         dismissKeyboard()
         when {
-            preview != null -> preview = null
             selected != null -> selected = null
             overview != null -> overview = null
             querying -> query = ""
         }
     }
-    BackHandler(enabled = preview != null || selected != null || overview != null || querying) { back() }
+    BackHandler(enabled = !host.open && (selected != null || overview != null || querying)) { back() }
     LaunchedEffect(selected, selectedAlbum, board) {
         if (selected != null && selectedAlbum == null && board?.overview?.metadataPending == false) {
-            preview = null
             selected = null
         }
     }
@@ -225,8 +357,13 @@ private fun ColumnScope.ConnectedDeviceSearch(api: DeviceScenesApi, baseUrl: Str
                 selectedGroup != null && selectedAlbum != null -> key(selectedAlbum.id) {
                     Column(Modifier.fillMaxSize()) {
                         val title = if (selectedGroup.kind == DeviceSearchKind.People) "人物 · ${selectedAlbum.title}" else selectedAlbum.title
-                        ScenePhotos(api, paired, selectedAlbum.id, title, legacy, preview,
-                            onBack = { back() }, onPreview = { dismissKeyboard(); preview = it })
+                        ScenePhotos(
+                            api = api, session = paired, id = selectedAlbum.id, title = title, legacy = legacy,
+                            viewerPath = host.viewedPath, transition = host.transition,
+                            onOpenViewer = { request -> dismissKeyboard(); host.onOpen(request) },
+                            onPhotosChanged = host.onPhotosChanged,
+                            onBack = { back() },
+                        )
                     }
                 }
                 overviewGroup != null -> Column(Modifier.fillMaxSize()) {
@@ -247,7 +384,7 @@ private fun ColumnScope.ConnectedDeviceSearch(api: DeviceScenesApi, baseUrl: Str
             }
         }
     }
-    if (preview == null) {
+    if (!host.open) {
         PhotoSearchBar(
             query = query,
             placeholder = if (board?.legacyScenesOnly == true) "搜索智能分类…" else deviceSearchHint,
@@ -376,9 +513,11 @@ private fun ScenePhotos(
     id: String,
     title: String,
     legacy: Boolean,
-    preview: DevicePhoto?,
+    viewerPath: String?,
+    transition: GalleryViewerTransition?,
+    onOpenViewer: (DeviceViewerRequest) -> Unit,
+    onPhotosChanged: (List<MediaItem>) -> Unit,
     onBack: () -> Unit,
-    onPreview: (DevicePhoto) -> Unit,
 ) {
     var load by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
@@ -386,12 +525,20 @@ private fun ScenePhotos(
     var images by remember { mutableStateOf(emptyList<DevicePhoto>()) }
     var offset by remember { mutableIntStateOf(0) }
     var total by remember { mutableIntStateOf(0) }
+    // A deleted photo shifts the server's row offsets, so the next page load restarts the album.
+    var resync by remember { mutableStateOf(false) }
     val scroll = rememberLazyGridState()
     val nearEnd by remember(scroll) { derivedStateOf {
         val lastVisible = scroll.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         lastVisible >= 0 && lastVisible >= images.size - 12
     } }
     LaunchedEffect(load) {
+        if (resync) {
+            resync = false
+            offset = 0
+            total = 0
+            images = emptyList()
+        }
         loading = true
         failure = null
         try {
@@ -404,13 +551,22 @@ private fun ScenePhotos(
         }
         loading = false
     }
-    LaunchedEffect(nearEnd, offset, loading, failure, preview) {
-        if (preview == null && !loading && failure == null && offset < total && (nearEnd || images.isEmpty())) load++
+    LaunchedEffect(nearEnd, offset, loading, failure, viewerPath) {
+        // While the viewer is open the grid is covered, so its scroll position cannot page it.
+        if (viewerPath == null && !loading && failure == null && offset < total && (nearEnd || images.isEmpty())) load++
     }
-    if (preview != null) {
-        ScenePageHeader(preview.name, onBack)
-        ScenePreview(session, preview)
-        return
+    // Swiping the viewer to the end of the loaded window pulls the next page in behind it.
+    LaunchedEffect(viewerPath, images.size, loading, failure, offset, total, resync) {
+        if (viewerPath == null || resync || loading || failure != null) return@LaunchedEffect
+        val index = images.indexOfFirst { it.path == viewerPath }
+        if (index >= 0 && index >= images.size - 6 && offset < total) load++
+    }
+    LaunchedEffect(viewerPath, resync) {
+        if (viewerPath == null && resync) load++
+    }
+    val viewerItems = remember(images, session, legacy) { images.map { it.toMediaItem(session, legacy) } }
+    LaunchedEffect(viewerItems, viewerPath) {
+        if (viewerPath != null && viewerItems.isNotEmpty()) onPhotosChanged(viewerItems)
     }
 
     ScenePageHeader(title, onBack, Modifier.fillMaxWidth().padding(start = 8.dp, end = 12.dp, top = 6.dp, bottom = 6.dp))
@@ -426,7 +582,20 @@ private fun ScenePhotos(
     }
     SearchPhotoGrid(state = scroll) {
         items(images, key = { it.path }) { photo ->
-            DevicePhotoThumb(session, photo.path, Modifier.aspectRatio(1f).clickable { onPreview(photo) }, photo.name, legacy)
+            DevicePhotoThumb(
+                session, photo.path,
+                Modifier.aspectRatio(1f).viewerThumbnail(photo.path, transition).clickable {
+                    val index = images.indexOf(photo)
+                    if (index >= 0) onOpenViewer(
+                        DeviceViewerRequest(viewerItems, index) { path ->
+                            images = images.filterNot { it.path == path }
+                            total = (total - 1).coerceAtLeast(0)
+                            resync = true
+                        },
+                    )
+                },
+                photo.name, legacy,
+            )
         }
         if (loading || error != null) {
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -461,29 +630,28 @@ private fun ScenePageHeader(title: String, onBack: () -> Unit, modifier: Modifie
     }
 }
 
-@Composable
-private fun ScenePreview(session: DeviceSceneSession, photo: DevicePhoto) {
-    val context = LocalContext.current
-    var retry by remember(photo.path) { mutableIntStateOf(0) }
-    var pending by remember(photo.path, retry) { mutableStateOf(true) }
-    var failed by remember(photo.path, retry) { mutableStateOf(false) }
-    val image = remember(context, session, photo.path, retry) {
-        session.originalUrl(photo.path)?.let { sceneImage(context, session, it) }
-    }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        key(retry) {
-            AsyncImage(image, photo.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
-                onSuccess = { pending = false }, onError = { pending = false; failed = true })
-        }
-        if (failed || image == null) TextButton(onClick = { retry++ }) { Text("原图加载失败，重试") }
-        else if (pending) CircularProgressIndicator()
-    }
+/** The shared viewer works on gallery-shaped items; the board sends size, mtime and dimensions too. */
+private fun DevicePhoto.toMediaItem(session: DeviceSceneSession, legacy: Boolean): MediaItem {
+    val thumb = (if (legacy) session.legacyThumbUrl(path) else session.thumbUrl(path))?.toString()
+    return MediaItem(
+        path = path,
+        name = name.ifBlank { path.substringAfterLast('/') },
+        size = size,
+        modTime = modTime,
+        type = if (MediaItem.hasVideoExtension(path)) "video" else "image",
+        width = width.takeIf { it > 0 },
+        height = height.takeIf { it > 0 },
+        galleryThumbnail = thumb?.let { CloudGalleryThumbnail(it, legacy = false) },
+    )
 }
 
+// Device-search photos use the same URLs as the cloud gallery, so letting Coil keep its default
+// caches reuses what the gallery already downloaded instead of pulling every byte again over the
+// hotspot. Nothing device-specific is written outside Coil's hashed, app-private cache.
 private fun sceneImage(context: Context, session: DeviceSceneSession, url: HttpUrl): ImageRequest =
     ImageRequest.Builder(context).data(url.toString())
         .httpHeaders(NetworkHeaders.Builder().set("Authorization", session.authorization).build())
-        .memoryCachePolicy(CachePolicy.DISABLED).diskCachePolicy(CachePolicy.DISABLED).build()
+        .build()
 
 @Composable
 private fun SceneMessage(text: String, retry: (() -> Unit)? = null) {

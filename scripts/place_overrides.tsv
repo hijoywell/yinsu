@@ -1,0 +1,3 @@
+# 手工修正：GeoNames 参考点在边界上比正确城市更近时的覆盖条目。
+# 格式与 place_cities.txt 一致：lat<TAB>lon<TAB>name（level 列省略）。坐标取 4 位小数。
+22.5407	114.0847	深圳市

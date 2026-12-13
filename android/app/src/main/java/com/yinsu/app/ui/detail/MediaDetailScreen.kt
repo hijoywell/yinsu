@@ -93,6 +93,7 @@ import android.Manifest
 import com.yinsu.app.data.local.LocalThumb
 import com.yinsu.app.domain.model.MediaItem
 import com.yinsu.app.domain.repository.FileRepository
+import com.yinsu.app.data.local.OfflinePlaceNames
 import com.yinsu.app.domain.repository.MediaRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,9 +106,10 @@ import java.util.Locale
 import javax.inject.Inject
 
 @HiltViewModel
-class DetailViewModel @Inject constructor(
+internal class DetailViewModel @Inject constructor(
     private val media: MediaRepository,
     private val files: FileRepository,
+    private val offlinePlaces: OfflinePlaceNames,
 ) : ViewModel() {
 
     private val _items = MutableStateFlow<List<MediaItem>>(emptyList())
@@ -138,6 +140,9 @@ class DetailViewModel @Inject constructor(
     fun videoPreviewUrl(path: String): String = media.previewUrl(path)
     fun downloadUrl(path: String): String = media.downloadUrl(path)
     fun authHeaders(): Map<String, String> = media.authHeaders()
+
+    /** Offline city lookup, so the info sheet names the place while the hotspot has no internet. */
+    internal fun offlinePlaces(): OfflinePlaceNames = offlinePlaces
 
     fun download(item: MediaItem) {
         if (_downloading.value || item.path.startsWith("content://")) return
@@ -184,9 +189,9 @@ class DetailViewModel @Inject constructor(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MediaDetailScreen(
+internal fun MediaDetailScreen(
     initialIndex: Int,
-    vm: DetailViewModel = hiltViewModel(),
+    vm: DetailViewModel,
     onDeleted: (String) -> Unit,
     onBack: () -> Unit,
     viewerTransition: GalleryViewerTransition? = null,
@@ -218,6 +223,16 @@ fun MediaDetailScreen(
     var isFilmstripScrubbing by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     val current = items[pager.currentPage.coerceIn(items.indices)]
+    // The hotspot serves one photo at a time: the visible page loads its original first, and only
+    // then do its pre-composed neighbours fetch theirs, so they never steal its bandwidth.
+    // Tracking finished paths (instead of one flag per settled page) keeps the chain alive when a
+    // neighbour was already prefetched: with a per-page flag the flag was reset on every swipe and
+    // the next photo was never prefetched again, so each later swipe paid a fresh 7 MB download.
+    var originalsLoaded by remember(items) { mutableStateOf(emptySet<String>()) }
+    val settledOriginalReady = items[pager.settledPage.coerceIn(items.indices)].path in originalsLoaded
+    // A 6-8 MB original needs a second on the device hotspot; say so instead of leaving the user
+    // staring at the tiny built-in thumbnail.
+    var originalPending by remember(pager.settledPage) { mutableStateOf(false) }
     var dragY by remember { mutableFloatStateOf(0f) }
     var settle by remember { mutableFloatStateOf(0f) }
     var landing by remember { mutableStateOf<Rect?>(null) }
@@ -262,7 +277,7 @@ fun MediaDetailScreen(
             return@LaunchedEffect
         }
         if (isFilmstripScrubbing) kotlinx.coroutines.delay(80)
-        headerLocation = readQuickLocation(context, current, locationGranted)
+        headerLocation = readQuickLocation(context, current, locationGranted, vm.offlinePlaces())
     }
 
     val motionReady = !pager.isScrollInProgress && pager.currentPage == pager.settledPage &&
@@ -283,7 +298,7 @@ fun MediaDetailScreen(
         if (it) {
             scope.launch {
                 val cur = items[pager.currentPage.coerceIn(items.indices)]
-                headerLocation = readQuickLocation(context, cur, true)
+                headerLocation = readQuickLocation(context, cur, true, vm.offlinePlaces())
             }
         }
     }
@@ -291,7 +306,7 @@ fun MediaDetailScreen(
         photoInfo = null
         loadingInfo = showInfo
         if (showInfo) {
-            val info = readPhotoInfo(context, current, locationGranted)
+            val info = readPhotoInfo(context, current, locationGranted, offline = vm.offlinePlaces())
             photoInfo = info
             info.shortLocation?.let { headerLocation = it }
         }
@@ -547,6 +562,8 @@ fun MediaDetailScreen(
         ) { page ->
             val item = items[page]
             val isCurrent = item.path == current.path && pager.settledPage == page
+            val neighbour = kotlin.math.abs(page - pager.settledPage) == 1
+            val wantsOriginal = page == pager.settledPage || (settledOriginalReady && neighbour)
             if (item.isVideo) {
                 val isLocalVideo = item.path.startsWith("content://")
                 VideoPlayerView(
@@ -564,7 +581,7 @@ fun MediaDetailScreen(
                 ViewerImage(
                     item = item,
                     previewModel = vm.filmstripModel(item),
-                    fullModel = vm.imageUrl(item.path),
+                    fullModel = if (wantsOriginal) vm.imageUrl(item.path) else null,
                     videoFrame = false,
                     isScrubbing = isFilmstripScrubbing,
                     active = pager.settledPage == page,
@@ -574,6 +591,10 @@ fun MediaDetailScreen(
                         if (isCurrent && motionReady && motionSpec != null) playLive(muted = false)
                     },
                     onMotionFinished = { finished -> if (livePlayback == finished) livePlayback = null },
+                    onOriginalLoaded = { originalsLoaded = originalsLoaded + item.path },
+                    onOriginalProgress = { loading ->
+                        if (pager.settledPage == page) originalPending = loading
+                    },
                     infoFraction = infoFraction,
                     onTap = { if (showInfo) closeInfo() else chrome = !chrome },
                 )
@@ -710,6 +731,18 @@ fun MediaDetailScreen(
                 }
             }
         }
+        if (originalPending && !current.isVideo && !showInfo) {
+            Row(
+                Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 62.dp)
+                    .clip(RoundedCornerShape(100.dp)).background(Color(0x66000000))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = Color.White)
+                Spacer(Modifier.width(8.dp))
+                Text("正在加载原图", color = Color.White, fontSize = 12.sp)
+            }
+        }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
             .padding(bottom = if (landscape) 8.dp else 113.dp))
         if (infoVisible) {
@@ -831,7 +864,7 @@ private class ViewerZoomState {
 private fun ViewerImage(
     item: MediaItem,
     previewModel: Any,
-    fullModel: Any,
+    fullModel: Any?,
     videoFrame: Boolean,
     isScrubbing: Boolean,
     active: Boolean,
@@ -839,6 +872,8 @@ private fun ViewerImage(
     livePlayback: LivePlayback?,
     onStartMotion: () -> Unit,
     onMotionFinished: (LivePlayback) -> Unit,
+    onOriginalLoaded: () -> Unit,
+    onOriginalProgress: (Boolean) -> Unit = {},
     infoFraction: State<Float>,
     onTap: () -> Unit,
 ) {
@@ -846,7 +881,7 @@ private fun ViewerImage(
     val onViewport = remember(zoom) { { size: IntSize -> zoom.viewport = size } }
     val context = LocalContext.current
     val requestedWidth = zoom.viewport.width.coerceAtMost(1440)
-    val longImageRequest = if (active && zoom.isLongImage && !videoFrame && requestedWidth > 0) {
+    val longImageRequest = if (fullModel != null && active && zoom.isLongImage && !videoFrame && requestedWidth > 0) {
         remember(context, fullModel, requestedWidth) {
             // A viewport-sized Fit decode drops the detail before the image is zoomed.
             ImageRequest.Builder(context).data(fullModel)
@@ -954,18 +989,22 @@ private fun ViewerImage(
                 modifier = Modifier.matchParentSize(),
             )
             // 第二层：停止划动后加载高分辨率原图覆盖在缩略图之上
-            if (!isScrubbing) {
+            if (!isScrubbing && fullModel != null) {
                 AsyncImage(
                     model = longImageRequest ?: viewerRequest(fullModel, videoFrame),
                     contentDescription = "媒体预览",
                     contentScale = ContentScale.Fit,
                     alignment = Alignment.Center,
+                    onLoading = { onOriginalProgress(true) },
                     onSuccess = { state ->
+                        onOriginalProgress(false)
                         val img = state.result.image
                         if (img.width > 0 && img.height > 0) {
                             zoom.aspect = img.width.toFloat() / img.height.toFloat()
                         }
+                        onOriginalLoaded()
                     },
+                    onError = { onOriginalProgress(false) },
                     modifier = Modifier.matchParentSize(),
                 )
             }

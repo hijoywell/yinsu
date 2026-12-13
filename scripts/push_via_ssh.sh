@@ -7,7 +7,11 @@ REMOTE_USER="ibssh_polsyerlym75dplzkwkyzfhdla"
 REMOTE_DIR="~/yinsu"
 
 echo "==> Packaging and uploading local repository to ${REMOTE_HOST}:${REMOTE_DIR}..."
+# COPYFILE_DISABLE stops macOS tar from adding AppleDouble "._*" entries, which would
+# otherwise be committed as junk files next to the real sources.
+export COPYFILE_DISABLE=1
 tar czf - \
+  --exclude='._*' \
   --exclude='.gradle' \
   --exclude='build' \
   --exclude='android/app/build' \

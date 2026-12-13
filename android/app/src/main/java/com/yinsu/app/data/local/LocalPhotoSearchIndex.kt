@@ -45,6 +45,9 @@ internal data class ScanRow(
     val needsTagReview: Boolean = false,
 )
 
+/** A city name the phone already resolved for one of its own photos, with that photo's GPS. */
+internal data class PlaceAnchor(val city: String, val lat: Double, val lon: Double)
+
 /** One photo's completed scan output, ready for [LocalPhotoSearchIndex.saveScans]. */
 internal data class ScanWrite(
     val uri: String,
@@ -348,6 +351,26 @@ internal class LocalPhotoSearchIndex @Inject constructor(@ApplicationContext con
             db.endTransaction()
         }
         deleteCropFiles(garbage)
+    }
+
+    /**
+     * Cities the phone already knows, with the coordinates they were resolved from. Device place
+     * albums only carry GPS, and the device hotspot has no internet, so these anchors are the
+     * offline way to give those albums a real place name.
+     */
+    suspend fun placeAnchors(): List<PlaceAnchor> = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery(
+            "SELECT city, lat, lon FROM photo WHERE city IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL LIMIT 20000",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    ensureActive()
+                    val city = c.getString(0)?.trim().orEmpty()
+                    if (city.isNotEmpty()) add(PlaceAnchor(city, c.getDouble(1), c.getDouble(2)))
+                }
+            }
+        }
     }
 
     /** Stored scan state for every photo in the index. */

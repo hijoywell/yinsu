@@ -68,7 +68,15 @@ internal fun isDevicePhotoPath(path: String): Boolean {
 internal data class DeviceScene(val label: String, val count: Int)
 
 @Serializable
-internal data class DevicePhoto(val path: String, val name: String)
+internal data class DevicePhoto(
+    val path: String,
+    val name: String,
+    /** Older firmware omits these; the album page still works without them. */
+    val size: Long = 0,
+    @SerialName("mtime") val modTime: Long? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+)
 
 @Serializable
 internal data class DevicePhotoPage(val items: List<DevicePhoto>, val total: Int)

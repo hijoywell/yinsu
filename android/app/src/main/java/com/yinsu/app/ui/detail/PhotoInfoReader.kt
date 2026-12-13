@@ -10,6 +10,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import com.yinsu.app.data.local.OfflinePlaceNames
 import com.yinsu.app.data.local.chineseAdministrativeCity
 import com.yinsu.app.domain.model.MediaItem
 import kotlinx.coroutines.Dispatchers
@@ -97,13 +98,14 @@ internal suspend fun readQuickLocation(
     context: Context,
     item: MediaItem,
     locationGranted: Boolean,
+    offline: OfflinePlaceNames? = null,
 ): String? {
     val key = "${item.path}_$locationGranted"
     infoCache[key]?.let { cached ->
         return cached.shortLocation ?: cached.coordinates
     }
     if (!locationGranted || !item.path.startsWith("content://") || item.isVideo) return null
-    val info = readPhotoInfo(context, item, locationGranted, addressTimeoutMs = 1_500L)
+    val info = readPhotoInfo(context, item, locationGranted, addressTimeoutMs = 1_500L, offline = offline)
     return info.shortLocation ?: info.coordinates
 }
 
@@ -112,6 +114,7 @@ internal suspend fun readPhotoInfo(
     item: MediaItem,
     locationGranted: Boolean,
     addressTimeoutMs: Long = 6_000L,
+    offline: OfflinePlaceNames? = null,
 ): PhotoInfo = withContext(Dispatchers.IO) {
     val cacheKey = "${item.path}_$locationGranted"
     infoCache[cacheKey]?.let { return@withContext it }
@@ -248,7 +251,7 @@ internal suspend fun readPhotoInfo(
                 val lat = coords[0].toDouble()
                 val lon = coords[1].toDouble()
                 coordinates = String.format(Locale.ROOT, "%.4f°, %.4f°", lat, lon)
-                geoText = resolveAddress(context, lat, lon, addressTimeoutMs)
+                geoText = resolveAddress(context, lat, lon, addressTimeoutMs, offline)
             }
 
             base.copy(
@@ -274,10 +277,21 @@ internal suspend fun readPhotoInfo(
     finalInfo
 }
 
-private suspend fun resolveAddress(context: Context, lat: Double, lon: Double, timeoutMs: Long): GeoText? {
+private suspend fun resolveAddress(
+    context: Context,
+    lat: Double,
+    lon: Double,
+    timeoutMs: Long,
+    offline: OfflinePlaceNames? = null,
+): GeoText? {
     val cacheKey = String.format(Locale.ROOT, "%.3f,%.3f", lat, lon)
     geoCache[cacheKey]?.let { return it }
-    if (!Geocoder.isPresent()) return null
+    // Offline first: the device hotspot has no internet, so the Play Services geocoder cannot
+    // answer there. The bundled table still names the city.
+    val bundled = offline?.nearest(lat, lon)?.takeIf { it.isNotBlank() }
+    if (!Geocoder.isPresent()) {
+        return bundled?.let { GeoText(shortLabel = it, fullAddress = null) }
+    }
 
     val addr = withTimeoutOrNull(timeoutMs) {
         runCatching {
@@ -293,7 +307,7 @@ private suspend fun resolveAddress(context: Context, lat: Double, lon: Double, t
                 geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
             }
         }.getOrNull()
-    } ?: return null
+    } ?: return bundled?.let { GeoText(shortLabel = it, fullAddress = null) }
 
     val administrative = listOfNotNull(addr.adminArea, addr.locality, addr.subAdminArea, addr.subLocality)
     val chineseCity = chineseAdministrativeCity(addr.adminArea, addr.locality, addr.subAdminArea, addr.subLocality)

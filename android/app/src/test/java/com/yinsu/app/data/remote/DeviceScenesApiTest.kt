@@ -96,7 +96,7 @@ class DeviceScenesApiTest {
 
         val page = fixture.api.photos(fixture.session, album.id, 60, legacyScenesOnly = false)
         assertEquals(437, page.total)
-        assertEquals(listOf(DevicePhoto("/photos/山水.jpg", "山水.jpg")), page.items)
+        assertEquals(listOf(DevicePhoto("/photos/山水.jpg", "山水.jpg", 42, 1790000000, 320, 240)), page.items)
         assertEquals("person:1", fixture.requests.last().first.queryParameter("id"))
         assertEquals("60", fixture.requests.last().first.queryParameter("offset"))
         assertTrue(fixture.requests.all { (url, auth) -> url.port == 8081 && auth == "Bearer fixture" })

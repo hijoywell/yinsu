@@ -1,0 +1,5 @@
+place_cities.txt — offline city table for reverse geocoding.
+
+Data (c) GeoNames (https://www.geonames.org), licensed under the Creative Commons
+Attribution 4.0 license (CC BY 4.0). Modified from the original dumps: filtered to
+cities and Chinese administrative seats, renamed with Chinese labels.

@@ -115,9 +115,19 @@ class ApiService @Inject constructor(
     }
 
     suspend fun deletePath(path: String) = withContext(Dispatchers.IO) {
-        client.deleteRaw("/api/v1/files", mapOf("path" to path))
+        // The board reports unlink failures inside the body, with either status 200 or 5xx: the
+        // photo library is mounted read-only, so "deleted" must never be assumed from HTTP alone.
+        val body = try {
+            client.deleteRaw("/api/v1/files", mapOf("path" to path))
+        } catch (e: ApiException) {
+            throw java.io.IOException(deleteFailureReason(e.message), e)
+        }
+        if (body.contains("\"error\"")) throw java.io.IOException(deleteFailureReason(body))
         Unit
     }
+
+    private fun deleteFailureReason(raw: String?): String =
+        if (raw != null && raw.contains("read-only", ignoreCase = true)) "设备相册为只读，无法删除" else "删除失败"
 
     // ---------- 存储 ----------
 

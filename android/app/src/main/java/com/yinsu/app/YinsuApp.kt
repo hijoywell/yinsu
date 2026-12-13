@@ -12,6 +12,7 @@ import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.video.VideoFrameDecoder
 import com.yinsu.app.data.local.LocalThumbFetcher
+import com.yinsu.app.data.local.OfflinePlaceNames
 import com.yinsu.app.data.local.LocalThumbKeyer
 import com.yinsu.app.data.remote.ApiClient
 import com.yinsu.app.data.remote.CLOUD_GALLERY_PORT
@@ -29,6 +30,16 @@ class YinsuApp : Application(), SingletonImageLoader.Factory {
 
     @Inject
     lateinit var apiClient: ApiClient
+
+    @Inject
+    internal lateinit var offlinePlaces: OfflinePlaceNames
+
+    override fun onCreate() {
+        super.onCreate()
+        // Reverse geocoding has to work without network (the device hotspot has none), so the
+        // bundled city table is parsed once here instead of on the first search.
+        Thread { offlinePlaces.warm() }.start()
+    }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val coilOkHttp = OkHttpClient.Builder()

@@ -34,6 +34,8 @@ import com.yinsu.app.ui.onboarding.OnboardingScreen
 import com.yinsu.app.ui.recordings.RecordingsScreen
 import com.yinsu.app.ui.settings.SettingsScreen
 import com.yinsu.app.ui.search.DeviceSceneScreen
+import com.yinsu.app.ui.search.DeviceViewerHost
+import com.yinsu.app.ui.search.DeviceViewerRequest
 import com.yinsu.app.ui.search.PhotoSearchScreen
 import com.yinsu.app.ui.search.PhotoSearchViewModel
 import kotlinx.coroutines.delay
@@ -59,6 +61,9 @@ fun YinsuRoot() {
     val viewerTransition = remember { GalleryViewerTransition() }
     var viewerIndex by remember { mutableStateOf<Int?>(null) }
     var viewedPath by remember { mutableStateOf<String?>(null) }
+    // Device category albums use the very same viewer; it lives here too so it is edge-to-edge.
+    var deviceViewer by remember { mutableStateOf<DeviceViewerRequest?>(null) }
+    var deviceViewedPath by remember { mutableStateOf<String?>(null) }
     var gallerySelecting by remember { mutableStateOf(false) }
     val appVm: AppViewModel = hiltViewModel()
 
@@ -93,7 +98,7 @@ fun YinsuRoot() {
             2 -> ROUTE_RECORDINGS
             else -> ROUTE_SETTINGS
         }
-        if (viewerIndex != null || nav.currentDestination?.route == target) return
+        if (viewerIndex != null || deviceViewer != null || nav.currentDestination?.route == target) return
         if (target == ROUTE_GALLERY && nav.popBackStack(ROUTE_GALLERY, inclusive = false, saveState = true)) return
         nav.navigate(target) {
             popUpTo(ROUTE_GALLERY) { saveState = true }
@@ -176,8 +181,28 @@ fun YinsuRoot() {
                             transition = viewerTransition,
                         )
                     }
-                    composable(ROUTE_DEVICE_SCENES) {
-                        DeviceSceneScreen(onClose = { nav.popBackStack() })
+                    composable(ROUTE_DEVICE_SCENES) { entry ->
+                        val detail: DetailViewModel = hiltViewModel(entry)
+                        DeviceSceneScreen(
+                            onClose = { nav.popBackStack() },
+                            host = DeviceViewerHost(
+                                open = deviceViewer != null,
+                                viewedPath = deviceViewedPath,
+                                transition = viewerTransition,
+                                onOpen = { request ->
+                                    detail.setItems(request.items)
+                                    deviceViewedPath = request.items.getOrNull(request.index)?.path
+                                    deviceViewer = request
+                                },
+                                onPhotosChanged = { items ->
+                                    // Paging in behind the viewer: extend the album without moving it.
+                                    if (deviceViewer != null && items.isNotEmpty()) {
+                                        detail.setItems(items)
+                                        deviceViewer = deviceViewer?.copy(items = items)
+                                    }
+                                },
+                            ),
+                        )
                     }
                     composable(ROUTE_FILES) {
                         FilesScreen(sideNav = sideNav)
@@ -213,6 +238,25 @@ fun YinsuRoot() {
                     viewerTransition.foregroundPath = null
                     viewedPath = null
                     viewerIndex = null
+                },
+            )
+        }
+        val device = deviceViewer
+        if (device != null && device.items.isNotEmpty() && currentRoute == ROUTE_DEVICE_SCENES && backStack != null) {
+            val detail: DetailViewModel = hiltViewModel(backStack!!)
+            MediaDetailScreen(
+                initialIndex = device.index.coerceIn(0, device.items.lastIndex),
+                vm = detail,
+                onDeleted = { path ->
+                    device.onDeleted(path)
+                    deviceViewer = device.copy(items = device.items.filterNot { it.path == path })
+                },
+                viewerTransition = viewerTransition,
+                onViewedPathChange = { deviceViewedPath = it },
+                onBack = {
+                    viewerTransition.foregroundPath = null
+                    deviceViewedPath = null
+                    deviceViewer = null
                 },
             )
         }

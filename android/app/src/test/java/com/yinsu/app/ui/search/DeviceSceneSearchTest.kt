@@ -1,5 +1,6 @@
 package com.yinsu.app.ui.search
 
+import com.yinsu.app.data.local.PlaceAnchor
 import com.yinsu.app.data.remote.DeviceSearchAlbum
 import com.yinsu.app.data.remote.DeviceSearchOverview
 import com.yinsu.app.data.remote.DeviceSearchSection
@@ -19,6 +20,37 @@ class DeviceSceneSearchTest {
         DeviceSearchSection("scenes", "智能分类", "类", listOf(scenery, group)),
         DeviceSearchSection("people", "人物", "位", listOf(person)),
     )))
+
+    @Test fun namesAPlaceCellFromTheNearestKnownCityWithoutReachingTooFar() {
+        // Anchors are individual photos of the phone's own index, so they sit inside the cell the
+        // board reports (the city centre would be tens of kilometres away from a cell's centre).
+        val anchors = listOf(
+            PlaceAnchor("酒泉市", 39.82, 98.18),
+            PlaceAnchor("张掖市", 38.95, 100.02),
+            PlaceAnchor("莫斯科市", 55.79, 37.62),
+        )
+        assertEquals("酒泉市", nearestPlaceName(anchors, 39.8, 98.2))
+        assertEquals("张掖市", nearestPlaceName(anchors, 39.0, 100.0))
+        assertEquals("莫斯科市", nearestPlaceName(anchors, 55.8, 37.6))
+        // Nothing within reach keeps the board's coordinate title instead of inventing a city.
+        assertNull(nearestPlaceName(anchors, 31.2, 121.5))
+        assertNull(nearestPlaceName(emptyList(), 39.8, 98.2))
+        // A wider search radius is honoured when the caller asks for it.
+        assertEquals("酒泉市", nearestPlaceName(anchors, 40.0, 98.2, maxDegrees = 0.5))
+    }
+
+    @Test fun placeAlbumsExposeTheirCoordinatesForReverseGeocoding() {
+        // The board only knows the EXIF grid cell; the phone turns it into a place name.
+        assertEquals(39.8 to 98.2, devicePlaceCoordinates(DeviceSearchAlbum("place:398:982", "约 北纬39.8° 东经98.2°", 172)))
+        assertEquals(-33.9 to 151.2, devicePlaceCoordinates(DeviceSearchAlbum("place:-339:1512", "约 南纬33.9° 东经151.2°", 5)))
+        assertEquals(55.8 to -37.6, devicePlaceCoordinates(DeviceSearchAlbum("place:558:-376", "约 北纬55.8° 西经37.6°", 95)))
+        // An id alone is enough when the title is missing or in another format.
+        assertEquals(39.0 to 100.0, devicePlaceCoordinates(DeviceSearchAlbum("place:390:1000", "未知地点", 167)))
+        // A board that already sends a real name, or a malformed id, must stay untouched.
+        assertNull(devicePlaceCoordinates(place))
+        assertNull(devicePlaceCoordinates(DeviceSearchAlbum("place:abc", "约 北纬", 1)))
+        assertNull(devicePlaceCoordinates(DeviceSearchAlbum("place:999:999", "地点", 1)))
+    }
 
     @Test fun searchesTitlesAndAliasesAcrossGroupsInLocalDisplayOrderWithoutInventingResults() {
         val sections = deviceSearchGroups(board)
